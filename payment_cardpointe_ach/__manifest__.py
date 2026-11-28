@@ -1,5 +1,5 @@
 {'name': 'CardPointe One-time ACH',
- 'version': '19.0.1.0.2',
+ 'version': '19.0.1.0.3',
  'license': 'LGPL-3',
  'author': 'ERP-FTW',
  'depends': ['payment_cardpointe'],

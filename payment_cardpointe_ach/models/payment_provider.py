@@ -29,7 +29,7 @@ class PaymentProvider(models.Model):
 
     def _cp_tokenizer_url(self, method_code):
         url = super()._cp_tokenizer_url(method_code)
-        if method_code != 'cardpointe_ach':
+        if not url or method_code != 'cardpointe_ach':
             return url
         parts = urlsplit(url)
         params = dict(parse_qsl(parts.query))
