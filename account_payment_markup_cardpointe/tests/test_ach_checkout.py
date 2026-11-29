@@ -93,6 +93,7 @@ class TestOnlineManualFee(TransactionCase):
     def test_enrolled_card_and_manual_ach_disclosure_accounting_and_replay(self):
         tx = self.transaction()
         original = tx.invoice_ids
+        original_number = original.name
         consent_amount = self.rendered_consent_amount(100)
         self.assertEqual(consent_amount, 103)
         self.assertEqual(tx._get_processing_values()['amount'], 103)
@@ -110,16 +111,19 @@ class TestOnlineManualFee(TransactionCase):
         self.assertIn('103.00 USD', tx.cp_ach_consent_text)
         self.assertEqual(tx.cp_submitted_amount, 103)
         tx._post_process()
-        fee = tx.markup_fee_move_id
-        self.assertEqual(fee.state, 'posted')
+        fee_line = tx.markup_invoice_line_id
+        self.assertEqual(fee_line.move_id, original)
+        self.assertEqual((fee_line.product_id, fee_line.price_total), (self.product, 3))
+        self.assertEqual((original.name, original.state, original.amount_total), (original_number, 'posted', 103))
         self.assertEqual(tx.payment_id.amount, 103)
         self.assertEqual(tx.payment_id.move_id.state, 'posted')
-        self.assertEqual((original.amount_residual, fee.amount_residual), (0, 0))
+        self.assertEqual(original.amount_residual, 0)
         payment = tx.payment_id
         tx._post_process()
         self.assertEqual(tx.payment_id, payment)
-        self.assertEqual(tx.markup_fee_move_id, fee)
-        self.assertEqual(tx.invoice_ids, original | fee)
+        self.assertFalse(tx.markup_fee_move_id)
+        self.assertEqual(tx.invoice_ids, original)
+        self.assertEqual(original.invoice_line_ids.filtered(lambda l: l.product_id == self.product), fee_line)
 
 
     def test_consent_to_current_checkout_total(self):
@@ -145,8 +149,9 @@ class TestOnlineManualFee(TransactionCase):
             self.assertEqual(call.call_args.args[2]['amount'], '25.75')
         self.assertIn('25.75 USD', tx.cp_ach_consent_text)
         tx._post_process()
-        self.assertEqual(tx.markup_fee_move_id.amount_total, 0.75)
-        self.assertEqual(tx.markup_fee_move_id.amount_residual, 0)
+        self.assertEqual(tx.markup_invoice_line_id.price_total, 0.75)
+        self.assertEqual(tx.markup_invoice_line_id.move_id, original)
+        self.assertEqual(original.amount_total, 100.75)
         self.assertEqual(original.amount_residual, 75)
         final = self.transaction(amount=75, invoice=original)
         self.assertEqual(final._get_processing_values()['amount'], 77.25)
@@ -158,8 +163,10 @@ class TestOnlineManualFee(TransactionCase):
             self.assertEqual(call.call_args.args[2]['amount'], '77.25')
         self.assertIn('77.25 USD', final.cp_ach_consent_text)
         final._post_process()
-        self.assertEqual(final.markup_fee_move_id.amount_total, 2.25)
-        self.assertEqual(final.markup_fee_move_id.amount_residual, 0)
+        self.assertEqual(final.markup_invoice_line_id.price_total, 2.25)
+        self.assertEqual(final.markup_invoice_line_id.move_id, original)
+        self.assertEqual(original.amount_total, 103)
+        self.assertFalse((tx | final).markup_fee_move_id)
         self.assertEqual(original.amount_residual, 0)
         self.assertEqual(tx.payment_id.amount + final.payment_id.amount, 103)
 
@@ -174,10 +181,10 @@ class TestOnlineManualFee(TransactionCase):
                           side_effect=lambda method, endpoint, payload: self.approval(tx, payload)):
             self.assertEqual(self.process(tx)['state'], 'done')
         tx._post_process()
-        fee = tx.markup_fee_move_id
-        self.assertEqual(fee.amount_total, 0.83)
-        self.assertEqual(fee.amount_residual, 0)
-        self.assertEqual((tx.invoice_ids - fee).amount_residual, 75)
+        self.assertFalse(tx.markup_fee_move_id)
+        self.assertEqual(tx.markup_invoice_line_id.price_total, 0.83)
+        self.assertEqual(tx.invoice_ids.amount_total, 100.83)
+        self.assertEqual(tx.invoice_ids.amount_residual, 75)
         self.assertEqual(tx.payment_id.amount, 25.83)
         self.product.taxes_id = False
         declined = self.transaction()
@@ -189,4 +196,6 @@ class TestOnlineManualFee(TransactionCase):
             declined._cp_process()
             self.assertEqual(call.call_count, 1)
         self.assertFalse(declined.markup_fee_move_id)
+        self.assertFalse(declined.markup_invoice_line_id)
+        self.assertEqual(declined.invoice_ids.amount_total, 100)
         self.assertFalse(declined.payment_id)
