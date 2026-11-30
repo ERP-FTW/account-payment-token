@@ -97,8 +97,6 @@ class PaymentTransaction(models.Model):
             return
         if any(value != self.cp_order_id for value in order_ids):
             return
-        if data.get('merchid') and str(data['merchid']) != self.cp_merchant_id:
-            return
         if data.get('retref'):
             self._cardpointe_set_provider_reference(data)
         self._process('cardpointe', data)
