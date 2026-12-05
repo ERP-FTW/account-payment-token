@@ -16,6 +16,8 @@ class PaymentTransaction(models.Model):
     @api.model_create_multi
     def create(self, vals_list):
         transactions = super().create(vals_list)
+        if self.env.context.get('skip_payment_markup'):
+            return transactions
         for tx in transactions:
             internal_payment = tx.operation == 'offline' and tx.payment_id and tx.payment_id.payment_type == 'inbound'
             if tx.source_transaction_id or (not internal_payment and tx.operation not in (
@@ -41,28 +43,47 @@ class PaymentTransaction(models.Model):
             if fee:
                 if already_invoiced and not invoice:
                     raise UserError(_("Open the invoice that should receive the fee and pay from that invoice."))
-                if invoice and invoice.state not in ('draft', 'posted'):
-                    raise UserError(_("Invoice %s cannot be amended in its current state.", invoice.display_name))
-                if invoice and invoice.state == 'posted':
-                    if not invoice.show_reset_to_draft_button:
-                        raise UserError(_("Odoo cannot reopen invoice %s to add the payment fee.", invoice.display_name))
-                    invoice._check_draftable()
-                    invoice._check_fiscal_lock_dates()
-                    invoice.line_ids._check_tax_lock_date()
-                    # Odoo reapplies outstanding credits up to the full open balance. An
-                    # unspent remainder or a shared bank match needs its existing allocation.
-                    for credit in invoice._get_reconciled_amls():
-                        statement = credit.statement_line_id
-                        if (credit.amount_residual or credit.amount_residual_currency
-                                or (statement and statement.move_id._get_reconciled_amls().move_id - invoice)):
-                            raise UserError(_("The fee cannot be added to %s automatically while preserving "
-                                              "its existing credit allocation.", invoice.display_name))
+                tx._markup_check_invoice_amendable(invoice, tx.amount)
                 tx.write({'amount': fee['total'], 'markup_amount': fee['fee'],
                           'markup_product_id': fee['product'].id, 'markup_price_unit': fee['unit'],
                           'markup_tax_ids': [Command.set(fee['taxes'].ids)], 'markup_invoice_id': invoice.id})
                 if internal_payment:
                     tx.payment_id.amount = tx.amount
         return transactions
+
+    def _markup_check_invoice_amendable(self, invoice, principal):
+        """Use the same accounting checks when quoting and before a new authorization."""
+        if invoice and invoice.state not in ('draft', 'posted'):
+            raise UserError(_("Invoice %s cannot be amended in its current state.", invoice.display_name))
+        if invoice and invoice.state == 'posted':
+            if self.operation in ('online_direct', 'online_redirect', 'online_token'):
+                currency = invoice.currency_id
+                requested = self.currency_id._convert(
+                    principal, currency, self.company_id, fields.Date.to_date(self.create_date))
+                if currency.compare_amounts(requested, invoice.amount_residual) > 0:
+                    raise UserError(_("The outstanding amount of %s has changed. Review the invoice before charging.",
+                                      invoice.display_name))
+            if not invoice.show_reset_to_draft_button:
+                raise UserError(_("Odoo cannot reopen invoice %s to add the payment fee.", invoice.display_name))
+            invoice._check_draftable()
+            invoice._check_fiscal_lock_dates()
+            invoice.line_ids._check_tax_lock_date()
+            # Odoo reapplies outstanding credits up to the full open balance. An
+            # unspent remainder or a shared bank match needs its existing allocation.
+            for credit in invoice._get_reconciled_amls():
+                statement = credit.statement_line_id
+                if (credit.amount_residual or credit.amount_residual_currency
+                        or (statement and statement.move_id._get_reconciled_amls().move_id - invoice)):
+                    raise UserError(_("The fee cannot be added to %s automatically while preserving "
+                                      "its existing credit allocation.", invoice.display_name))
+
+    def _set_pending(self, *, state_message=None, extra_allowed_states=()):
+        if self.env.context.get('starting_payment_authorization'):
+            for tx in self.filtered(lambda t: t.markup_amount and not t.markup_invoice_line_id
+                                    and not t.markup_fee_move_id):
+                tx._markup_check_invoice_amendable(tx.markup_invoice_id or tx.invoice_ids[:1],
+                                                  tx.amount - tx.markup_amount)
+        return super()._set_pending(state_message=state_message, extra_allowed_states=extra_allowed_states)
 
     def _markup_sale_order(self):
         return self.sale_order_ids[:1] if 'sale_order_ids' in self._fields else False

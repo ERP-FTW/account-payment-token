@@ -1,0 +1,12 @@
+<odoo>
+    <record id="payment_method_markup_exemption_form" model="ir.ui.view">
+        <field name="name">payment.method.markup.exemption</field>
+        <field name="model">payment.method</field>
+        <field name="inherit_id" ref="payment.payment_method_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='markup_percent']" position="after">
+                <field name="markup_exemption"/>
+            </xpath>
+        </field>
+    </record>
+</odoo>

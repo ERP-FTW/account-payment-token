@@ -10,6 +10,11 @@ class PaymentProvider(models.Model):
     def _get_default_payment_method_codes(self):
         return ['card'] if self.code == 'cardpointe' else super()._get_default_payment_method_codes()
 
+    @api.depends('code')
+    def _compute_feature_support_fields(self):
+        super()._compute_feature_support_fields()
+        self.filtered(lambda provider: provider.code == 'cardpointe').support_tokenization = True
+
     @api.model
     def _get_compatible_providers(
         self, company_id, partner_id, amount, currency_id=None, force_tokenization=False,

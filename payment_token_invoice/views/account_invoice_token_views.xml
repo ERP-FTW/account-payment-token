@@ -13,7 +13,8 @@
                         <field name="currency_id"/>
                     </group>
                     <group>
-                        <field name="token_id" required="1"/>
+                        <field name="token_id" required="1" context="{'invoice_token_picker': True}"
+                               options="{'no_create': True}"/>
                         <field name="amount"/>
                     </group>
                 </sheet>
