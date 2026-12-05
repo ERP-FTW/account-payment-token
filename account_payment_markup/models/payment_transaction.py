@@ -30,19 +30,14 @@ class PaymentTransaction(models.Model):
                 invoice = tx.payment_id.invoice_ids.filtered(lambda m: m.move_type == 'out_invoice')[:1]
                 if not invoice:
                     continue
-            already_invoiced = order and not invoice and order.invoice_status == 'invoiced'
-            if already_invoiced:
-                # A fully invoiced sale can be paid from the order as well as from its invoice.
-                open_invoices = order.invoice_ids.filtered(lambda m: m.move_type == 'out_invoice'
-                    and m.state in ('draft', 'posted') and m.amount_residual > 0
-                    and any(not line.is_downpayment for line in m.invoice_line_ids.sale_line_ids))
-                if len(open_invoices) == 1:
-                    invoice = open_invoices
             fee = tx.payment_method_id._checkout_markup(
                 tx.provider_id, tx.amount, tx.currency_id, tx.partner_id, invoice or order)
+            if fee and order and not invoice:
+                invoice = tx._markup_order_invoice(order)
+                if invoice:
+                    fee = tx.payment_method_id._checkout_markup(
+                        tx.provider_id, tx.amount, tx.currency_id, tx.partner_id, invoice)
             if fee:
-                if already_invoiced and not invoice:
-                    raise UserError(_("Open the invoice that should receive the fee and pay from that invoice."))
                 tx._markup_check_invoice_amendable(invoice, tx.amount)
                 tx.write({'amount': fee['total'], 'markup_amount': fee['fee'],
                           'markup_product_id': fee['product'].id, 'markup_price_unit': fee['unit'],
@@ -51,18 +46,31 @@ class PaymentTransaction(models.Model):
                     tx.payment_id.amount = tx.amount
         return transactions
 
+    def _markup_order_invoice(self, order):
+        # A draft or partial invoice can exist before the order says fully invoiced.
+        open_invoices = order.invoice_ids.filtered(lambda move: (
+            move.move_type == 'out_invoice'
+            and (move.state == 'draft' or (move.state == 'posted' and move.amount_residual > 0))
+            and any(line.order_id == order and not line.is_downpayment
+                    for line in move.invoice_line_ids.sale_line_ids)
+        ))
+        if len(open_invoices) > 1 or (not open_invoices and order.invoice_status == 'invoiced'):
+            raise UserError(_("Open the invoice that should receive the fee and pay from that invoice."))
+        return open_invoices
+
     def _markup_check_invoice_amendable(self, invoice, principal):
         """Use the same accounting checks when quoting and before a new authorization."""
         if invoice and invoice.state not in ('draft', 'posted'):
             raise UserError(_("Invoice %s cannot be amended in its current state.", invoice.display_name))
+        if invoice and self.operation in ('online_direct', 'online_redirect', 'online_token'):
+            currency = invoice.currency_id
+            requested = self.currency_id._convert(
+                principal, currency, self.company_id, fields.Date.to_date(self.create_date))
+            due = invoice.amount_total if invoice.state == 'draft' else invoice.amount_residual
+            if currency.compare_amounts(requested, due) > 0:
+                raise UserError(_("The outstanding amount of %s has changed. Review the invoice before charging.",
+                                  invoice.display_name))
         if invoice and invoice.state == 'posted':
-            if self.operation in ('online_direct', 'online_redirect', 'online_token'):
-                currency = invoice.currency_id
-                requested = self.currency_id._convert(
-                    principal, currency, self.company_id, fields.Date.to_date(self.create_date))
-                if currency.compare_amounts(requested, invoice.amount_residual) > 0:
-                    raise UserError(_("The outstanding amount of %s has changed. Review the invoice before charging.",
-                                      invoice.display_name))
             if not invoice.show_reset_to_draft_button:
                 raise UserError(_("Odoo cannot reopen invoice %s to add the payment fee.", invoice.display_name))
             invoice._check_draftable()
@@ -81,12 +89,20 @@ class PaymentTransaction(models.Model):
         if self.env.context.get('starting_payment_authorization'):
             for tx in self.filtered(lambda t: t.markup_amount and not t.markup_invoice_line_id
                                     and not t.markup_fee_move_id):
-                tx._markup_check_invoice_amendable(tx.markup_invoice_id or tx.invoice_ids[:1],
-                                                  tx.amount - tx.markup_amount)
+                tx._markup_bind_invoice()
+                tx._markup_check_invoice_amendable(tx.markup_invoice_id, tx.amount - tx.markup_amount)
         return super()._set_pending(state_message=state_message, extra_allowed_states=extra_allowed_states)
 
     def _markup_sale_order(self):
         return self.sale_order_ids[:1] if 'sale_order_ids' in self._fields else False
+
+    def _markup_bind_invoice(self):
+        if not self.markup_invoice_id:
+            invoice = self.invoice_ids[:1]
+            if not invoice and (order := self._markup_sale_order()):
+                invoice = self._markup_order_invoice(order)
+            if invoice:
+                self.markup_invoice_id = invoice
 
     def _set_done(self, *, state_message=None, extra_allowed_states=()):
         done = super()._set_done(state_message=state_message, extra_allowed_states=extra_allowed_states)
@@ -101,12 +117,32 @@ class PaymentTransaction(models.Model):
         return done
 
     def _post_process(self):
-        # The processor's approval is recorded independently of invoice posting.
-        for tx in self.filtered(lambda t: t.state == 'done' and not t.is_post_processed
-                                and t.markup_invoice_id and not t.markup_invoice_line_id):
-            with self.env.cr.savepoint():
-                tx.with_company(tx.company_id).with_context(skip_invoice_sync=False)._add_markup_product()
+        for tx in self.filtered(lambda t: t.state == 'done' and not t.is_post_processed):
+            tx._markup_prepare_invoice_payment()
         return super()._post_process()
+
+    def _markup_prepare_invoice_payment(self):
+        if not self.markup_amount or self.markup_fee_move_id:
+            return
+        # Older or late-linked invoice transactions can have the native invoice relation
+        # without our fee target. Order-only flows invoice their sale fee line natively.
+        if not self.markup_invoice_id and not self._markup_sale_order():
+            self._markup_bind_invoice()
+        invoice = self.markup_invoice_id
+        if not invoice:
+            return
+        if not self.markup_invoice_line_id:
+            with self.env.cr.savepoint():
+                self.with_company(self.company_id).with_context(skip_invoice_sync=False)._add_markup_product()
+        if not self.markup_invoice_line_id or self.markup_invoice_line_id not in invoice.invoice_line_ids:
+            raise UserError(_("The payment fee is missing from invoice %s.", invoice.display_name))
+        if invoice not in self.invoice_ids:
+            self.invoice_ids = [Command.link(invoice.id)]
+
+    def _create_payment(self, **extra_create_values):
+        # All native accounting payment creation must see the fee on the original invoice.
+        self._markup_prepare_invoice_payment()
+        return super()._create_payment(**extra_create_values)
 
     def _add_markup_product(self):
         if self.markup_invoice_line_id or self.markup_fee_move_id or not self.markup_product_id:

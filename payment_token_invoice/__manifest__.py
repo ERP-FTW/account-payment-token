@@ -1,7 +1,7 @@
 {
     "name": "Invoice Token Payment Wizard",
     "summary": "Charge customer invoices with saved payment tokens from the backend.",
-    "version": "19.0.1.0.4",
+    "version": "19.0.1.0.5",
     "category": "Accounting/Accounting",
     "license": "LGPL-3",
     "author": "ERP-FTW",

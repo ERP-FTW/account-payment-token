@@ -44,7 +44,10 @@
         <field name="inherit_id" ref="account.view_move_form"/>
         <field name="arch" type="xml">
             <xpath expr="//header" position="inside">
+                <field name="can_charge_saved_card" invisible="1" groups="account.group_account_invoice"/>
                 <button name="action_open_token_payment_wizard"
+                        groups="account.group_account_invoice"
+                        invisible="not can_charge_saved_card"
                         type="object"
                         string="Charge with Saved Card"
                         class="btn-primary"/>
