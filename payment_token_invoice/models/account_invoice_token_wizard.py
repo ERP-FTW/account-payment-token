@@ -21,7 +21,7 @@ class AccountInvoiceTokenWizard(models.TransientModel):
     partner_id = fields.Many2one(
         "res.partner",
         string="Customer",
-        related="invoice_id.partner_id",
+        related="invoice_id.commercial_partner_id",
         store=False,
         readonly=True,
     )
@@ -48,7 +48,7 @@ class AccountInvoiceTokenWizard(models.TransientModel):
         "payment.token",
         string="Payment Method (Token)",
         required=True,
-        domain="[('partner_id', '=', partner_id), ('company_id', 'in', (company_id, False))]",
+        domain="[('partner_id', '=', partner_id), ('company_id', '=', company_id)]",
     )
 
     @api.model
@@ -71,6 +71,8 @@ class AccountInvoiceTokenWizard(models.TransientModel):
         if not invoice:
             raise UserError(_("No invoice selected."))
 
+        invoice.check_access("write")
+
         if invoice.state != "posted":
             raise UserError(_("Only posted invoices can be charged."))
 
@@ -79,6 +81,26 @@ class AccountInvoiceTokenWizard(models.TransientModel):
 
         if invoice.amount_residual <= 0:
             raise UserError(_("The invoice has no outstanding amount to charge."))
+
+        # Refuse a new charge while an earlier attempt on this invoice is
+        # still in progress (draft/pending/authorized). Native online/portal
+        # payments hide "Pay" while a transaction is pending for the same
+        # reason: residual is unchanged until the in-flight transaction
+        # reaches a final state (done/cancel/error), so without this guard a
+        # resubmit would create a second transaction for the same residual
+        # and both could later settle, charging the customer twice.
+        in_progress_tx = invoice.transaction_ids.filtered(
+            lambda tx: tx.state in ("draft", "pending", "authorized")
+        )
+        if in_progress_tx:
+            raise UserError(_(
+                "A payment attempt for this invoice is already in progress "
+                "(transaction %(ref)s, status: %(state)s). Wait for it to "
+                "complete before charging again."
+            ) % {
+                "ref": in_progress_tx[0].reference,
+                "state": in_progress_tx[0].state,
+            })
 
         if self.amount <= 0:
             raise UserError(_("The amount to charge must be strictly positive."))
@@ -94,12 +116,26 @@ class AccountInvoiceTokenWizard(models.TransientModel):
         if not self.token_id:
             raise UserError(_("Please select a saved payment method (token)."))
 
+        if not self.token_id.active or self.token_id.company_id != invoice.company_id:
+            raise UserError(_("Select an active payment method for the invoice company."))
         if self.token_id.partner_id != invoice.partner_id.commercial_partner_id:
             raise UserError(
                 _(
                     "The selected token belongs to a different customer than the invoice."
                 )
             )
+
+    def _invoice_token_charge_context(self, token):
+        """Context flags applied to the backend token-charge transaction.
+
+        Standalone default (no markup-exemption bridge installed): this
+        staff-initiated backend wizard has no checkout screen to disclose a
+        markup fee on, so it unconditionally exempts the charge from
+        ``account_payment_markup``'s checkout fee via ``skip_payment_markup``.
+        ``payment_token_invoice_markup`` overrides this hook to make that
+        exemption an opt-in, per payment method, setting instead.
+        """
+        return {"skip_payment_markup": True}
 
     def action_charge_with_token(self):
         """Create a payment.transaction and send a token payment request.
@@ -113,19 +149,20 @@ class AccountInvoiceTokenWizard(models.TransientModel):
 
         invoice = self.invoice_id
         token = self.token_id
-        provider = token.provider_id
+        # payment.provider and payment.transaction are base.group_system-only in native
+        # Odoo ACLs (addons/payment/security/ir.model.access.csv); native portal
+        # controllers (addons/payment/controllers/portal.py) read/create these the same
+        # way, in sudo mode, for a logged-in portal user. An ordinary internal billing
+        # user (e.g. account.group_account_invoice, which only implies base.group_user)
+        # needs the same treatment to charge a saved token from this backend wizard:
+        # read the provider via sudo() here (only provider.id/display_name are read,
+        # never credentials), and create/drive the transaction itself via sudo() below
+        # so every subsequent call on that same recordset (_send_payment_request,
+        # _post_process, state reads) inherits the sudoed environment.
+        provider = token.sudo().provider_id
 
         if not provider:
             raise UserError(_("The selected token is not linked to a payment provider."))
-
-        # payment_cardpointe_base provides shared configuration and terminal
-        # services, but it does not implement saved-token charging.  Refuse
-        # before creating a transaction so an unsupported CardPointe token
-        # can never look like a successfully submitted invoice payment.
-        if provider.code == "cardpointe":
-            raise UserError(_(
-                "CardPointe saved-token charging is not supported by the installed integration."
-            ))
 
         # NEW: Odoo 18 requires payment_method_id on payment.transaction
         payment_method = token.payment_method_id
@@ -177,7 +214,18 @@ class AccountInvoiceTokenWizard(models.TransientModel):
             "company_id": invoice.company_id.id,
         }
 
-        tx = self.env["payment.transaction"].create(tx_vals)
+        # skip_payment_markup: an optional checkout-fee module (account_payment_markup)
+        # may add a disclosed surcharge for a payer completing checkout themselves.
+        # This wizard is a staff-initiated backend charge for the exact amount on an
+        # already-posted invoice, with no checkout screen to disclose a fee on, so the
+        # amount charged here must stay exactly "amount" with no fee added on top.
+        # The exact context is resolved by _invoice_token_charge_context so an optional
+        # bridge module (payment_token_invoice_markup) can make the exemption
+        # conditional on the selected token's payment method without touching this
+        # method; the standalone default below preserves the unconditional exemption.
+        tx = self.env["payment.transaction"].sudo().with_context(
+            **self._invoice_token_charge_context(token)
+        ).create(tx_vals)
 
         # We log the transaction reference early for easier tracing
         _logger.info(
@@ -197,6 +245,22 @@ class AccountInvoiceTokenWizard(models.TransientModel):
 
         # Request provider to perform the token payment.
         tx._send_payment_request()
+
+        # This backend wizard has no browser polling the payment status page
+        # (payment.controllers.post_processing.PaymentPostProcessing.poll_status)
+        # and no guarantee the post-processing cron runs before the user looks
+        # at the invoice, so neither of the two paths that normally invoke
+        # native post-processing fires here. Trigger it synchronously instead,
+        # exactly as the transaction form's "Process Transaction" button does
+        # (payment.models.payment_transaction: action_post_process ->
+        # _post_process()). _post_process() only acts on transactions already
+        # in a final 'done'/'cancel' state and is otherwise a no-op, so a
+        # pending or failed outcome is left untouched, and it is idempotent
+        # (account_payment's override only creates the payment once, guarded
+        # by tx.payment_id) if post-processing later runs again for the same
+        # transaction (manual button, cron retry, or a replayed call).
+        if not tx.is_post_processed:
+            tx._post_process()
 
         # Provider may update state sync/async; we record current state for visibility
         invoice.message_post(

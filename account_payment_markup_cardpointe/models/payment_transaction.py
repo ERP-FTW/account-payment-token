@@ -52,7 +52,7 @@ class PaymentTransaction(models.Model):
 
     def _cp_prepare_authorization(self, token, options):
         result, payload = super()._cp_prepare_authorization(token, options)
-        if self.markup_amount or not (self.cp_quote or self._cp_uses_program()):
+        if self.operation == 'validation' or self.markup_amount or not (self.cp_quote or self._cp_uses_program()):
             return result, payload
         postal = options.get('postal')
         result = self._cp_prepare_quote(token, postal, options.get('quote_id'))
