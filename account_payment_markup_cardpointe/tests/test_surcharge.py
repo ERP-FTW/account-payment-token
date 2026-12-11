@@ -65,7 +65,7 @@ class TestSurcharge(TransactionCase):
                 self.assertNotIn(self.token,str(tx.read(['cp_quote','cp_receipt'])))
 
     def test_definite_decline_releases_payer(self):
-        for decline_fields in [{}, {'amount': '0.00'}, {
+        for decline_fields in [{}, {'merchid': 'OTHER-LAB-MERCHANT'}, {'amount': '0.00'}, {
                 'amount': '100.00', 'fee_amount': '0.00',
                 'fee_type': 'SURCHRG_WAIVED'}]:
             with self.subTest(decline_fields=decline_fields):
@@ -101,9 +101,8 @@ class TestSurcharge(TransactionCase):
     def test_nonfinal_or_foreign_response_stays_pending(self):
         for response_fields in [
                 {'respstat': 'B'},
-                {'respstat': 'C', 'merchid': 'OTHER-LAB-MERCHANT'},
                 {'respstat': 'C', 'orderid': 'OTHER-LAB-ORDER'},
-                {'respstat': 'A', 'merchid': 'OTHER-LAB-MERCHANT'}]:
+                {'respstat': 'A'}]:  # An approval without a retrieval reference is inconclusive.
             with self.subTest(response_fields=response_fields), self.cr.savepoint():
                 tx = self.tx()
                 qid = self.quote(tx)

@@ -8,10 +8,13 @@ ACCOUNT_CLASSES = {
     'business_savings': ('Business savings', 'ESAV', 'CCD'),
 }
 CONSENT_VERSION = 'one-time-ach-v1'
+SPLIT_CONSENT_VERSION = 'one-time-ach-split-v1'
 
 
 class PaymentProvider(models.Model):
     _inherit = 'payment.provider'
+
+    cp_ach_split_fields = fields.Boolean(string='Use separate ACH routing and account fields')
 
     # Retain historical configuration on existing databases. Checkout uses the chosen account type.
     cp_ach_agreement_ref = fields.Char(string='Signed company agreement evidence reference (CCD)', groups='base.group_system')
@@ -24,8 +27,22 @@ class PaymentProvider(models.Model):
         self.ensure_one()
         return [(key, info[0]) for key, info in ACCOUNT_CLASSES.items()]
 
+    def _cp_ach_cardsecure_url(self):
+        # Reuse the merchant-specific, validated HTTPS origin, including its UAT site.
+        url = self._cp_tokenizer_url('card')
+        if not url:
+            return False
+        parts = urlsplit(url)
+        return urlunsplit((parts.scheme, parts.netloc, '/cardsecure/api/v1/ccn/tokenize', '', ''))
+
+    def _cp_ach_consent_version(self):
+        return SPLIT_CONSENT_VERSION if self.cp_ach_split_fields else CONSENT_VERSION
+
     def _cp_ach_consent(self, amount, currency):
-        return ('I authorize %s to initiate a one-time ACH debit of %.2f %s from the bank account entered in the secure Fiserv form. This authorization applies only to this payment. Gateway acceptance does not mean bank funding is complete.' % (self.company_id.name, amount, currency.name))
+        entry = 'above' if self.cp_ach_split_fields else 'in the secure Fiserv form'
+        return ('I authorize %s to initiate a one-time ACH debit of %.2f %s from the bank account '
+                'entered %s. This authorization applies only to this payment. Gateway acceptance '
+                'does not mean bank funding is complete.' % (self.company_id.name, amount, currency.name, entry))
 
     def _cp_tokenizer_url(self, method_code):
         url = super()._cp_tokenizer_url(method_code)
