@@ -114,7 +114,7 @@ class TestOnlineACH(TransactionCase):
         self.assertEqual(tx.state, 'pending')
         tx._set_canceled('Test isolation')
 
-        for change in [{'amount':'11.00'},{'orderid':'other'},{'merchid':'other'},{'retref':None},{'amount':None},{'respstat':'B'},{'currency':'EUR'}]:
+        for change in [{'amount':'11.00'},{'orderid':'other'},{'retref':None},{'amount':None},{'respstat':'B'},{'currency':'EUR'}]:
             with self.subTest(change=change):
                 tx=self.tx()
                 with patch.object(type(self.provider),'_cp_online_request',side_effect=lambda *a,**k:self.answer(tx,**change)):
@@ -123,6 +123,58 @@ class TestOnlineACH(TransactionCase):
                     self.assertEqual(tx.state, expected)
                 if tx.state == 'pending':
                     tx._set_canceled('Test isolation')
+
+    def test_processor_mid_on_split_ach_authorization_and_recovery(self):
+        self.provider.cp_ach_split_fields = True
+        bank = self.env['account.journal'].create({'name': 'ACH test bank', 'code': 'AMID', 'type': 'bank'})
+        self.provider.journal_id = bank
+        bank.inbound_payment_method_line_ids.payment_account_id = self.env['account.account'].create({
+            'name': 'ACH outstanding receipts', 'code': 'ACHOUT', 'account_type': 'asset_current',
+            'reconcile': True,
+        })
+        invoice = self.invoice(amount=6.90)
+        approval = {
+            'merchid': 'PROCESSOR-MID', 'amount': '6.90', 'retref': 'LAB-ACH-REFERENCE',
+            'respproc': 'BPAY', 'respcode': '00', 'respstat': 'A', 'resptext': 'Approved',
+        }
+        for lost_reply in (False, True):
+            with self.subTest(lost_reply=lost_reply):
+                tx = self.tx(amount=6.90)
+                if lost_reply:
+                    invoice = invoice.copy()
+                    invoice.action_post()
+                tx.invoice_ids = invoice
+
+                def gateway(method, endpoint, payload=None):
+                    if method == 'PUT':
+                        self.assertEqual(endpoint, 'auth')
+                        self.assertEqual(payload['merchid'], 'LAB-NONROUTABLE')
+                        self.assertNotIn('bankaba', payload)
+                        if lost_reply:
+                            raise TimeoutError()
+                        # The direct BPAY reply omits both the order and currency.
+                        return {'ok': True, 'data': dict(approval)}
+                    self.assertEqual((method, endpoint), (
+                        'GET', f'inquireByOrderid/{tx.cp_order_id}/LAB-NONROUTABLE'))
+                    return {'ok': True, 'data': dict(approval, orderId=tx.cp_order_id, currency='USD')}
+
+                with patch.object(type(self.provider), '_cp_online_request', side_effect=gateway) as call:
+                    self.submit(tx, consent_amount='6.90', consent_version='one-time-ach-split-v1')
+                    if lost_reply:
+                        self.assertEqual(tx.state, 'pending')
+                    self.assertEqual(tx._cp_process()['state'], 'done')
+                    self.assertEqual(tx._cp_process()['state'], 'done')
+                self.assertEqual(call.call_count, 2 if lost_reply else 1)
+                self.assertEqual(tx.provider_reference, approval['retref'])
+                self.assertEqual(tx.cp_merchant_id, 'LAB-NONROUTABLE')
+                self.assertEqual(tx.cp_ach_consent_version, 'one-time-ach-split-v1')
+                self.assertIn('6.90 USD', tx.cp_ach_consent_text)
+                tx._post_process()
+                payment = tx.payment_id
+                self.assertEqual(payment.amount, 6.90)
+                self.assertEqual(invoice.amount_residual, 0)
+                tx._post_process()
+                self.assertEqual(tx.payment_id, payment)
 
     def test_echeck_decline_from_order_inquiry(self):
         tx = self.tx()
@@ -291,3 +343,33 @@ class TestOnlineACH(TransactionCase):
         url=self.provider._cp_tokenizer_url('cardpointe_ach')
         for param in ['fullmobilekeyboard=true','useexpiry=false','usecvv=false','cardnumbernumericonly=false']:
             self.assertIn(param,url)
+
+    def test_split_form_is_optional_and_only_used_for_ach(self):
+        self.assertTrue(self.render_consent().xpath('//iframe'))
+        self.provider.cp_ach_split_fields = True
+        self.provider.payment_method_ids = self.ach
+        self.provider.cardpointe_tokenizer_url = False
+        form = self.render_consent()
+        self.assertFalse(form.xpath('//iframe'))
+        fields = form.xpath('//div[@class="o_cp_bank_fields"]')[0]
+        self.assertEqual(fields.get('data-url'),
+                         'https://fts-uat.cardconnect.com/cardsecure/api/v1/ccn/tokenize')
+        self.assertEqual(len(fields.xpath('.//input')), 2)
+        self.assertFalse(fields.xpath('.//input[@name]'))
+        self.assertNotIn('secure Fiserv form', form.text_content())
+        self.provider.payment_method_ids = self.card | self.ach
+        self.assertTrue(self.render_consent(self.card).xpath('//iframe'))
+        self.assertFalse(self.render_consent(self.card).xpath('//div[@class="o_cp_bank_fields"]'))
+
+        self.provider.cardpointe_tokenizer_url = 'https://fts.cardconnect.com/itoke/old?usecvv=true'
+        self.assertEqual(self.provider._cp_ach_cardsecure_url(),
+                         'https://fts.cardconnect.com/cardsecure/api/v1/ccn/tokenize')
+        self.provider.cardpointe_tokenizer_url = 'https://example.invalid/tokenize'
+        self.assertFalse(self.provider._cp_ach_cardsecure_url())
+
+    def test_changed_consent_form_prevents_submission(self):
+        self.provider.cp_ach_split_fields = True
+        with patch.object(type(self.provider), '_cp_online_request') as gateway:
+            with self.assertRaisesRegex(ValidationError, 'form changed'):
+                self.submit(self.tx(), consent_version='one-time-ach-v1')
+        gateway.assert_not_called()

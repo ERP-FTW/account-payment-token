@@ -92,6 +92,8 @@ class PaymentTransaction(models.Model):
             return
 
         # Direct replies belong to this HTTP request. Inquiries must identify the saved order.
+        # BPAY can return its processor MID for ACH on both paths. Keep using the saved
+        # request MID for inquiries; equality with the response MID is not expected.
         order_ids = [data[k] for k in ('orderId', 'orderid') if k in data]
         if not direct and (not order_ids or not data.get('merchid')):
             return
