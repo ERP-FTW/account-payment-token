@@ -176,6 +176,30 @@ class TestOnlineACH(TransactionCase):
                 tx._post_process()
                 self.assertEqual(tx.payment_id, payment)
 
+    def test_differing_merchid_on_direct_response_still_resolves(self):
+        # Some matching-order replies echo the processor's merchant identifier.
+        tx = self.tx()
+        with patch.object(type(self.provider), '_cp_online_request',
+                           side_effect=lambda *a, **k: self.answer(tx, merchid='other')) as call:
+            self.submit(tx)
+        self.assertEqual(tx.state, 'done')
+        self.assertEqual(tx.provider_reference, 'LAB-REFERENCE')
+        self.assertEqual(call.call_count, 1)
+
+    def test_differing_merchid_on_inquiry_response_still_resolves(self):
+        # Same compatibility, via the GET inquiry path: an inquiry whose reply matches this
+        # transaction's own order id, but echoes a differing merchid, still resolves the
+        # pending attempt instead of being silently dropped.
+        tx = self.tx()
+        with patch.object(type(self.provider), '_cp_online_request', return_value={}):
+            self.submit(tx)
+        with patch.object(type(self.provider), '_cp_online_request',
+                           return_value=self.answer(tx, merchid='other')) as call:
+            self.submit(tx)
+        self.assertEqual(tx.state, 'done')
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(call.call_args.args[0], 'GET')
+
     def test_echeck_decline_from_order_inquiry(self):
         tx = self.tx()
         with patch.object(type(self.provider), '_cp_online_request', return_value={}):

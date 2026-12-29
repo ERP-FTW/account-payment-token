@@ -40,6 +40,17 @@ class TestSurcharge(TransactionCase):
     def reply(self, tx, fee='3.00', total='103.00', kind='SURCHRG'):
         return {'ok':True,'data':{'merchid':self.cfg.mid,'orderid':tx.cp_order_id,'retref':'LAB-REFERENCE','respstat':'A','amount':total,'fee_amount':fee,'fee_type':kind}}
 
+    def test_saving_a_card_skips_the_purchase_surcharge_quote(self):
+        tx = self.tx()
+        tx.write({'amount': 0, 'operation': 'validation', 'tokenize': True})
+        with patch.object(type(self.p), '_cp_online_request', return_value={}) as gateway:
+            tx._cp_process(self.token)
+        gateway.assert_called_once()
+        method, endpoint, payload = gateway.call_args.args
+        self.assertEqual((method, endpoint), ('PUT', 'auth'))
+        self.assertEqual((payload['amount'], payload['capture'], payload['profile']), ('0.00', 'n', 'Y'))
+        self.assertFalse(tx.cp_quote_id)
+
     def test_first_acceptance_quote_auth_receipt_readback(self):
         for quote, fee, total, kind in [
             ({'token':'CREDIT','postal':'NOT_RESTRICTED','fee_amount':'3.00'},'3.00','103.00','SURCHRG'),

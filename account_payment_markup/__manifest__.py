@@ -1,6 +1,6 @@
 {
     'name': 'Account Payment Markup',
-    'version': '19.0.3.0.1',
+    'version': '19.0.3.0.3',
     'category': 'Accounting/Payment Providers',
     'summary': 'Add the selected payment method’s fee product at checkout',
     'depends': ['account_payment'],

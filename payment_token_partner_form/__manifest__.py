@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 {
     "name": "Internal Tokenization from Contact",
-    "version": "19.0.1.0.0",
+    "version": "19.0.1.0.1",
     "category": "Accounting/Payment",
     "summary": "Let internal users tokenize and save a customer payment method from Contacts.",
-    "depends": ["contacts", "payment", "portal", "website"],
+    "depends": ["payment", "portal"],
     "data": [
         "security/ir.model.access.csv",
         "views/tokenize_partner_payment_method_view.xml",

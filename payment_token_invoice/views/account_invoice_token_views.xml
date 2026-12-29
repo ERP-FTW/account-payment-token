@@ -13,7 +13,8 @@
                         <field name="currency_id"/>
                     </group>
                     <group>
-                        <field name="token_id" required="1"/>
+                        <field name="token_id" required="1" context="{'invoice_token_picker': True}"
+                               options="{'no_create': True}"/>
                         <field name="amount"/>
                     </group>
                 </sheet>
@@ -43,7 +44,10 @@
         <field name="inherit_id" ref="account.view_move_form"/>
         <field name="arch" type="xml">
             <xpath expr="//header" position="inside">
+                <field name="can_charge_saved_card" invisible="1" groups="account.group_account_invoice"/>
                 <button name="action_open_token_payment_wizard"
+                        groups="account.group_account_invoice"
+                        invisible="not can_charge_saved_card"
                         type="object"
                         string="Charge with Saved Card"
                         class="btn-primary"/>
