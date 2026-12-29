@@ -27,6 +27,15 @@ class PaymentTransaction(models.Model):
             raise ValidationError('The payment amount changed. Review and authorize the current total.')
         if account_class not in ACCOUNT_CLASSES:
             raise ValidationError('Select the bank account type.')
+        version = self.provider_id._cp_ach_consent_version()
+        if options.get('consent_version', CONSENT_VERSION) != version:
+            raise ValidationError('The ACH form changed. Reload the page and review the authorization.')
         _, accttype, entry = ACCOUNT_CLASSES[account_class]
-        self.write({'cp_ach_consent_text': self.provider_id._cp_ach_consent(self.amount,self.currency_id), 'cp_ach_consent_version': CONSENT_VERSION, 'cp_ach_consent_at': fields.Datetime.now(), 'cp_ach_account_class': account_class, 'cp_ach_entry_code': entry})
+        self.write({
+            'cp_ach_consent_text': self.provider_id._cp_ach_consent(self.amount, self.currency_id),
+            'cp_ach_consent_version': version,
+            'cp_ach_consent_at': fields.Datetime.now(),
+            'cp_ach_account_class': account_class,
+            'cp_ach_entry_code': entry,
+        })
         return None, {'accttype':accttype, 'achEntryCode':entry, 'name':self.partner_name[:30], **({'achDescription':'PURCHASE'} if entry=='WEB' else {})}

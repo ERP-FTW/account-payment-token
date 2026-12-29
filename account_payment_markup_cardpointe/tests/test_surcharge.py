@@ -113,7 +113,7 @@ class TestSurcharge(TransactionCase):
         for response_fields in [
                 {'respstat': 'B'},
                 {'respstat': 'C', 'orderid': 'OTHER-LAB-ORDER'},
-                {'respstat': 'A', 'merchid': 'OTHER-LAB-MERCHANT'}]:
+                {'respstat': 'A'}]:  # An approval without a retrieval reference is inconclusive.
             with self.subTest(response_fields=response_fields), self.cr.savepoint():
                 tx = self.tx()
                 qid = self.quote(tx)
