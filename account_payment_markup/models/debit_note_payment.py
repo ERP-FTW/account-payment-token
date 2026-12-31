@@ -1,0 +1,176 @@
+from odoo import Command, _, fields, models
+from odoo.exceptions import UserError
+
+
+class PaymentTransaction(models.Model):
+    _inherit = 'payment.transaction'
+
+    def _markup_select_principal(self, invoice):
+        """Resolve Odoo's installment option once; never infer it from a tx reference."""
+        self.ensure_one()
+        if (invoice.move_type != 'out_invoice' or invoice.company_id != self.company_id
+                or invoice.currency_id != self.currency_id
+                or invoice.commercial_partner_id != self.partner_id.commercial_partner_id
+                or (self.invoice_ids and self.invoice_ids != invoice)):
+            raise UserError(_("Pay one posted customer invoice in its own currency to use a fee debit note."))
+
+        terms = invoice.line_ids.filtered(lambda line: line.display_type == 'payment_term')
+        terms = terms.filtered(lambda line: not line.reconciled and line.amount_residual_currency > 0)
+        currency = self.currency_id
+        if self.markup_installment_reference and self.markup_installment_reference != invoice.name:
+            next_payment = invoice._get_invoice_next_payment_values()
+            if (self.markup_installment_reference != next_payment.get('next_payment_reference')
+                    or currency.compare_amounts(self.amount, next_payment.get('next_amount_to_pay', 0))):
+                raise UserError(_("The selected installment has changed. Reload the invoice before paying."))
+            installments = next_payment['not_reconciled_installments']
+            if next_payment['installment_state'] == 'overdue':
+                installments = [item for item in installments if item['type'] == 'overdue']
+            else:
+                installments = installments[:1]
+            terms = terms & self.env['account.move.line'].concat(*(item['line'] for item in installments))
+        elif self.operation == 'offline' and self.env.context.get('active_model') == 'account.move.line':
+            active_ids = self.env.context.get('active_ids', [])
+            if set(active_ids) - set(terms.ids):
+                raise UserError(_("Select only open receivable lines on this invoice."))
+            terms = terms.filtered(lambda line: line.id in active_ids)
+
+        due = sum(terms.mapped('amount_residual_currency'))
+        comparison = currency.compare_amounts(self.amount, due)
+        if not terms or comparison > 0 or (comparison < 0 and len(terms) > 1):
+            raise UserError(_("Select an open installment or pay the full open balance of the selected lines."))
+        return [[line.id, self.amount if len(terms) == 1 else line.amount_residual_currency] for line in terms]
+
+    def _markup_lock(self, records):
+        if records.try_lock_for_update(allow_referencing=True) != records:
+            raise UserError(_("Another payment is updating this transaction or its receivables. Try again shortly."))
+
+    def _markup_check_debit_note(self, *, lock=False):
+        self.ensure_one()
+        invoice = self.markup_invoice_id
+        currency = self.currency_id
+        plan = self.markup_principal_allocation or []
+        lines = self.env['account.move.line'].browse([line_id for line_id, _amount in plan]).exists()
+        if not invoice or not lines or len(lines) != len(plan):
+            raise UserError(_("The selected invoice receivables no longer exist."))
+        if lock:
+            self._markup_lock(invoice)
+            self._markup_lock(lines)
+            invoice.invalidate_recordset(['state'])
+            lines.invalidate_recordset(['amount_residual_currency', 'reconciled', 'account_id'])
+        account = lines.account_id
+        if (invoice.state != 'posted' or invoice.company_id != self.company_id
+                or invoice.currency_id != currency or lines.move_id != invoice
+                or len(account) != 1 or account.account_type != 'asset_receivable' or not account.reconcile
+                or any(line.display_type != 'payment_term' or line.reconciled for line in lines)
+                or currency.compare_amounts(self.markup_principal_amount, sum(amount for _id, amount in plan))
+                or currency.compare_amounts(self.amount, self.markup_principal_amount + self.markup_amount)
+                or currency.compare_amounts(self.markup_amount, 0) <= 0):
+            raise UserError(_("The selected receivables no longer support this fee and principal allocation."))
+        if self.state != 'done' and self.provider_id.capture_manually:
+            raise UserError(_("A fee debit note requires a provider configured for automatic capture."))
+        company_tx = self.with_company(self.company_id)
+        product = company_tx.markup_product_id
+        position = invoice.fiscal_position_id
+        if not (product.product_tmpl_id.get_product_accounts(fiscal_pos=position)['income']
+                or invoice.journal_id.default_account_id):
+            raise UserError(_("Configure an income account for the fee product before charging."))
+        fee = company_tx.markup_tax_ids.compute_all(
+            self.markup_price_unit, currency=currency, product=product, partner=invoice.partner_id,
+        )['total_included']
+        if currency.compare_amounts(fee, self.markup_amount):
+            raise UserError(_("The fee taxes no longer match the quoted amount."))
+        for line, (_line_id, amount) in zip(lines, plan):
+            residual_diff = currency.compare_amounts(line.amount_residual_currency, amount)
+            if currency.compare_amounts(amount, 0) <= 0 or residual_diff < 0 or (len(lines) > 1 and residual_diff):
+                raise UserError(_("The selected installment balance has changed. Reload the invoice before paying."))
+
+        if self.payment_id:
+            if self.payment_id.destination_account_id != account:
+                raise UserError(_("The payment and the selected invoice lines must use the same receivable account."))
+        elif not self._markup_debit_payment_method_line():
+            raise UserError(_("Configure an inbound journal payment method for this provider before charging."))
+        return lines, account
+
+    def _markup_debit_payment_method_line(self):
+        return self.provider_id.journal_id.inbound_payment_method_line_ids.filtered(
+            lambda line: line.payment_provider_id == self.provider_id)
+
+    def _markup_create_debit_note(self, account):
+        invoice = self.markup_invoice_id
+        today = fields.Date.context_today(self)
+        note = self.env['account.move'].create({
+            'move_type': 'out_invoice', 'debit_origin_id': invoice.id,
+            'company_id': invoice.company_id.id, 'journal_id': invoice.journal_id.id,
+            'partner_id': invoice.partner_id.id, 'currency_id': invoice.currency_id.id,
+            'fiscal_position_id': invoice.fiscal_position_id.id,
+            'invoice_date': today, 'invoice_date_due': today, 'invoice_payment_term_id': False,
+            'invoice_origin': invoice.name, 'ref': self.reference,
+            'invoice_line_ids': [Command.create({
+                'product_id': self.markup_product_id.id, 'quantity': 1, 'discount': 0,
+                'price_unit': self.markup_price_unit, 'tax_ids': [Command.set(self.markup_tax_ids.ids)],
+            })],
+        })
+        fee_line = note.line_ids.filtered(lambda line: line.display_type == 'payment_term')
+        fee_line.account_id = account
+        note.action_post()
+        if (len(fee_line) != 1 or fee_line.date_maturity != note.invoice_date
+                or self.currency_id.compare_amounts(fee_line.amount_residual_currency, self.markup_amount)):
+            raise UserError(_("The posted fee debit note does not match the quoted fee or due date."))
+        return note, fee_line
+
+    def _markup_post_debit_note_payment(self, **extra_create_values):
+        self.ensure_one()
+        if self.state != 'done':
+            raise UserError(_("Only a successful payment can post a fee debit note."))
+        self._markup_lock(self)
+        self.invalidate_recordset(['payment_id', 'markup_fee_move_id'])
+        if self.markup_fee_move_id:
+            return self.payment_id
+        principal_lines, account = self._markup_check_debit_note(lock=True)
+        invoice = self.markup_invoice_id
+        note, fee_line = self._markup_create_debit_note(account)
+        payment = self.payment_id
+        if not payment:
+            # The native transaction helper reconciles all invoices in one batch. Keep
+            # that path unchanged elsewhere and use the native payment model here.
+            payment = self.env['account.payment'].create({
+                **extra_create_values,
+                'amount': self.amount, 'payment_type': 'inbound', 'partner_type': 'customer',
+                'currency_id': self.currency_id.id, 'company_id': self.company_id.id,
+                'partner_id': self.partner_id.commercial_partner_id.id,
+                'journal_id': self.provider_id.journal_id.id,
+                'payment_method_line_id': self._markup_debit_payment_method_line().id,
+                'payment_token_id': self.token_id.id, 'payment_transaction_id': self.id,
+                'memo': f'{self.reference} - {self.provider_reference or ""}',
+                'invoice_ids': [Command.set((invoice | note).ids)],
+                'destination_account_id': account.id,
+            })
+        else:
+            payment.invoice_ids = [Command.link(invoice.id), Command.link(note.id)]
+        if payment.state == 'draft':
+            payment.action_post()
+
+        receipt = payment.move_id.line_ids.filtered(lambda line: line.account_id == account)
+        currency = self.currency_id
+        if (payment.move_id.state != 'posted' or len(receipt) != 1 or receipt.matched_debit_ids
+                or currency.compare_amounts(-receipt.amount_residual_currency, self.amount)):
+            raise UserError(_("The posted receipt does not match the checkout total."))
+        (receipt | fee_line).reconcile()
+        if not fee_line.reconciled or currency.compare_amounts(-receipt.amount_residual_currency, self.markup_principal_amount):
+            raise UserError(_("The receipt could not settle the fee before allocating the principal."))
+        (receipt | principal_lines).reconcile()
+
+        expected = dict(self.markup_principal_allocation)
+        expected[fee_line.id] = self.markup_amount
+        matches = receipt.matched_debit_ids
+        if (not receipt.reconciled or set(matches.debit_move_id.ids) != set(expected)
+                or any(currency.compare_amounts(
+                    sum(matches.filtered(lambda match: match.debit_move_id.id == line_id).mapped('debit_amount_currency')),
+                    amount,
+                ) for line_id, amount in expected.items())):
+            raise UserError(_("The receipt did not match the quoted fee and selected principal lines exactly."))
+        self.write({
+            'payment_id': payment.id, 'markup_fee_move_id': note.id,
+            'invoice_ids': [Command.link(invoice.id), Command.link(note.id)],
+        })
+        return payment

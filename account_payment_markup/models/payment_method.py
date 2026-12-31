@@ -1,10 +1,18 @@
 from odoo import fields, models
 
 
+FEE_POSTING_METHODS = [('reopen', 'Reopen Invoice'), ('debit_note', 'Debit Note')]
+
+
 class PaymentMethod(models.Model):
     _inherit = 'payment.method'
 
     markup_percent = fields.Float('Markup (%)', company_dependent=True, digits=(16, 4))
+    markup_posting_method = fields.Selection(
+        FEE_POSTING_METHODS, string='Fee posting method', company_dependent=True,
+        default='reopen',
+        help='For a posted invoice, add the fee to the original invoice or post a separate debit note.',
+    )
     markup_product_id = fields.Many2one(
         'product.product', string='Fee product', company_dependent=True, check_company=True,
         domain=[('type', '=', 'service')],
