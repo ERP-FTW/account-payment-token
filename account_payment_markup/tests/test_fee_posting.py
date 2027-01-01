@@ -39,14 +39,14 @@ class TestFeePosting(AccountTestInvoicingCommon):
         })
 
     def _invoice(self, amount=900, **values):
-        return self._create_invoice(partner_id=self.partner_a.id, currency_id=self.usd.id,
+        return self._create_invoice(partner_id=self.partner_a.id, currency_id=values.pop('currency_id', self.usd.id),
             invoice_date=fields.Date.today() - timedelta(days=90), post=values.pop('post', True),
             invoice_line_ids=[self._prepare_invoice_line(price_unit=amount, tax_ids=[])], **values)
 
     def _tx(self, invoice, amount, **values):
         return self.env['payment.transaction'].create({
             'provider_id': self.provider.id, 'payment_method_id': self.method.id,
-            'partner_id': self.partner_a.id, 'currency_id': self.usd.id,
+            'partner_id': self.partner_a.id, 'currency_id': (invoice.currency_id if invoice else self.usd).id,
             'invoice_ids': [Command.set(invoice.ids)] if invoice else [],
             'amount': amount, 'operation': 'online_direct', **values,
         })
@@ -173,6 +173,141 @@ class TestFeePosting(AccountTestInvoicingCommon):
             refund_tx._post_process()
             self.assertFalse(refund_tx.markup_amount or refund_tx.markup_fee_move_id)
             self.assertEqual((refund_tx.payment_id.payment_type, refund_tx.payment_id.amount), ('outbound', 20))
+
+    def test_native_register_payment_saved_card(self):
+        method_model = self.env['account.payment.method'].sudo()
+        inbound = method_model.search([('code', '=', self.provider.code), ('payment_type', '=', 'inbound')])
+        inbound = inbound or method_model.create({
+            'name': 'Synthetic token method', 'code': self.provider.code, 'payment_type': 'inbound',
+        })
+        gateway = self.env['account.payment.method.line'].sudo().create({
+            'payment_method_id': inbound.id, 'payment_provider_id': self.provider.id, 'journal_id': self.bank.id,
+            'payment_account_id': self.company_data['default_account_assets'].id,
+        })
+        for mode in ('debit_note', 'reopen'):
+            self.method.markup_posting_method = mode
+            for principal, gross in ((100, 102), (40, 40.80)):
+                with self.subTest(mode=mode, principal=principal):
+                    invoice = self._invoice(100)
+                    wizard = self.env['account.payment.register'].with_context(
+                        active_model='account.move', active_ids=invoice.ids,
+                    ).create({'journal_id': self.bank.id, 'payment_method_line_id': gateway.id,
+                              'payment_token_id': self.token.id, 'amount': principal})
+
+                    def mock_provider(tx):
+                        self.assertEqual((tx.operation, tx.token_id, tx.amount), ('offline', self.token, gross))
+                        tx._set_done()
+
+                    with patch.object(type(self.env['payment.transaction']), '_send_payment_request',
+                                      autospec=True, side_effect=mock_provider) as transport:
+                        payment = wizard._create_payments()
+                        tx = payment.payment_transaction_id
+                        tx._charge_with_token()
+                        tx._post_process()
+                        transport.assert_called_once()
+                    self.assertEqual((tx.payment_id, payment.amount, payment.move_id.state, invoice.amount_residual),
+                                     (payment, gross, 'posted', 100 - principal))
+                    self.assertEqual(self.env['account.payment'].search_count([('payment_transaction_id', '=', tx.id)]), 1)
+                    if mode == 'debit_note':
+                        fee = self.usd.round(principal * .02)
+                        self._assert_note(tx, invoice, fee, self._receivables(invoice))
+                        self.assertEqual(invoice.debit_note_ids, tx.markup_fee_move_id)
+                    else:
+                        self.assertEqual((invoice.amount_total, tx.markup_invoice_line_id.product_id),
+                                         (100 + self.usd.round(principal * .02), self.product))
+                        self.assertFalse(invoice.debit_note_ids)
+                    _logger.info('FEE_REGISTER mode=%s receipt=%s principal=%s residual=%s',
+                                 mode, gross, principal, invoice.amount_residual)
+
+    def test_foreign_currency_exact_document_amounts(self):
+        eur = self.env.ref('base.EUR')
+        eur.active = True
+        today = fields.Date.today()
+        rates = self.env['res.currency.rate'].create([
+            {'name': today - timedelta(days=120), 'company_id': self.company.id, 'currency_id': eur.id, 'rate': 1},
+            {'name': today - timedelta(days=1), 'company_id': self.company.id, 'currency_id': eur.id, 'rate': .8},
+        ])
+        for old_rate, new_rate in ((1, .8), (.8, 1)):
+            rates[0].rate, rates[1].rate = old_rate, new_rate
+            for principal, fee in ((100, 2), (40, .8)):
+                with self.subTest(old_rate=old_rate, new_rate=new_rate, principal=principal):
+                    invoice = self._invoice(100, currency_id=eur.id)
+                    line = self._receivables(invoice)
+                    tx = self._tx(invoice, principal)
+                    self.assertEqual(tx._get_processing_values()['amount'], principal + fee)
+                    receipt = self._receivables(self._finish(tx).move_id)
+                    note = tx.markup_fee_move_id
+                    fee_line = self._receivables(note)
+                    matches = receipt.matched_debit_ids.sorted('id')
+                    self.assertEqual(matches[0].debit_move_id, fee_line)
+                    self.assertEqual(fee_line.account_id, receipt.account_id)
+                    self.assertEqual((note.amount_total, note.amount_residual, invoice.amount_residual,
+                                      receipt.amount_residual_currency), (fee, 0, 100 - principal, 0))
+                    self.assertTrue(receipt.reconciled)
+                    for aml, expected in ((fee_line, fee), (line, principal)):
+                        parts = matches.filtered(lambda p: p.debit_move_id == aml)
+                        self.assertEqual((sum(parts.mapped('debit_amount_currency')),
+                                          sum(parts.mapped('credit_amount_currency'))), (expected, expected))
+                    _logger.info('FEE_FX rates=%s->%s principal=%s fee=%s residual=%s exchange=%s',
+                                 old_rate, new_rate, principal, fee, invoice.amount_residual,
+                                 (matches.exchange_move_id | line.exchange_move_ids).ids)
+
+    def _assert_captured_credit(self, tx, invoice, applied, credit, *, selected=None):
+        payment = tx.payment_id
+        receipt = self._receivables(payment.move_id)
+        principal = selected if selected is not None else self._receivables(invoice)
+        note = tx.markup_fee_move_id
+        fee = self._receivables(note)
+        matches = receipt.matched_debit_ids.sorted('id')
+        self.assertEqual((payment.move_id.state, payment.amount, note.debit_origin_id, note.state, note.amount_residual),
+                         ('posted', tx.amount, invoice, 'posted', 0))
+        self.assertEqual((fee.account_id, receipt.account_id), (principal.account_id, principal.account_id))
+        self.assertEqual((matches[0].debit_move_id, matches[0].amount), (fee, tx.markup_amount))
+        self.assertEqual(matches[1:].debit_move_id, principal if applied else self.env['account.move.line'])
+        self.assertEqual(sum(matches[1:].mapped('amount')), applied)
+        self.assertEqual(-receipt.amount_residual_currency, credit)
+        tx._post_process()
+        self.assertEqual((tx.payment_id, tx.markup_fee_move_id), (payment, note))
+        _logger.info('FEE_CAPTURED_BALANCE receipt=%s fee=%s applied=%s open_credit=%s principal_left=%s',
+                     payment.amount, note.amount_total, applied, credit, invoice.amount_residual)
+
+    def test_post_capture_balance_drops_keep_cash_as_open_credit(self):
+        unrelated = self._invoice(100)
+        for amount, second_applied, credit in ((900, 0, 900), (600, 300, 300)):
+            invoice = self._invoice()
+            first, second = self._tx(invoice, amount), self._tx(invoice, amount)
+            for tx in (first, second):
+                tx._get_processing_values()
+                tx._set_done()
+            first._post_process()
+            second._post_process()
+            self._assert_captured_credit(first, invoice, amount, 0)
+            self._assert_captured_credit(second, invoice, second_applied, credit)
+            self.assertEqual(len(invoice.debit_note_ids), 2)
+            self.assertEqual((invoice.amount_total, invoice.amount_residual, invoice.state), (900, 0, 'posted'))
+
+        term = self.env['account.payment.term'].create({'name': 'Synthetic overdue and future', 'line_ids': [
+            Command.create({'value': 'percent', 'value_amount': 50, 'nb_days': 0}),
+            Command.create({'value': 'percent', 'value_amount': 50, 'nb_days': 120}),
+        ]})
+        invoice = self._invoice(1800, invoice_payment_term_id=term.id)
+        selected, unselected = self._receivables(invoice).sorted('date_maturity')
+        reference = invoice._get_invoice_next_payment_values()['next_payment_reference']
+        tx = self._tx(invoice, 900, markup_installment_reference=reference)
+        self.assertEqual(tx.markup_principal_allocation, [[selected.id, 900]])
+        tx._get_processing_values()
+        tx._set_done()
+        manual = self.env['account.payment.register'].with_context(
+            active_model='account.move.line', active_ids=selected.ids,
+        ).create({'journal_id': self.bank.id, 'payment_method_line_id': self.manual.id, 'amount': 100})
+        payment = manual._create_payments()
+        prior_matches = self._receivables(payment.move_id).matched_debit_ids
+        self.assertEqual(prior_matches.amount, 100)
+        tx._post_process()
+        self._assert_captured_credit(tx, invoice, 800, 100, selected=selected)
+        self.assertEqual(self._receivables(payment.move_id).matched_debit_ids, prior_matches)
+        self.assertEqual((selected.amount_residual, unselected.amount_residual, invoice.amount_residual,
+                          unrelated.amount_residual), (0, 900, 900, 100))
 
     def test_preflight_failure_cancel_and_no_fee(self):
         invoice = self._invoice(100)

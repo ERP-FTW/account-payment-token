@@ -44,7 +44,7 @@ class PaymentTransaction(models.Model):
         if records.try_lock_for_update(allow_referencing=True) != records:
             raise UserError(_("Another payment is updating this transaction or its receivables. Try again shortly."))
 
-    def _markup_check_debit_note(self, *, lock=False):
+    def _markup_check_debit_note(self, *, lock=False, before_capture=True):
         self.ensure_one()
         invoice = self.markup_invoice_id
         currency = self.currency_id
@@ -61,12 +61,13 @@ class PaymentTransaction(models.Model):
         if (invoice.state != 'posted' or invoice.company_id != self.company_id
                 or invoice.currency_id != currency or lines.move_id != invoice
                 or len(account) != 1 or account.account_type != 'asset_receivable' or not account.reconcile
-                or any(line.display_type != 'payment_term' or line.reconciled for line in lines)
+                or any(line.display_type != 'payment_term' for line in lines)
+                or any(currency.compare_amounts(amount, 0) <= 0 for _id, amount in plan)
                 or currency.compare_amounts(self.markup_principal_amount, sum(amount for _id, amount in plan))
                 or currency.compare_amounts(self.amount, self.markup_principal_amount + self.markup_amount)
                 or currency.compare_amounts(self.markup_amount, 0) <= 0):
             raise UserError(_("The selected receivables no longer support this fee and principal allocation."))
-        if self.state != 'done' and self.provider_id.capture_manually:
+        if before_capture and self.provider_id.capture_manually:
             raise UserError(_("A fee debit note requires a provider configured for automatic capture."))
         company_tx = self.with_company(self.company_id)
         product = company_tx.markup_product_id
@@ -79,10 +80,11 @@ class PaymentTransaction(models.Model):
         )['total_included']
         if currency.compare_amounts(fee, self.markup_amount):
             raise UserError(_("The fee taxes no longer match the quoted amount."))
-        for line, (_line_id, amount) in zip(lines, plan):
-            residual_diff = currency.compare_amounts(line.amount_residual_currency, amount)
-            if currency.compare_amounts(amount, 0) <= 0 or residual_diff < 0 or (len(lines) > 1 and residual_diff):
-                raise UserError(_("The selected installment balance has changed. Reload the invoice before paying."))
+        if before_capture:
+            for line, (_line_id, amount) in zip(lines, plan):
+                residual_diff = currency.compare_amounts(line.amount_residual_currency, amount)
+                if line.reconciled or residual_diff < 0 or (len(lines) > 1 and residual_diff):
+                    raise UserError(_("The selected installment balance has changed. Reload the invoice before paying."))
 
         if self.payment_id:
             if self.payment_id.destination_account_id != account:
@@ -126,7 +128,9 @@ class PaymentTransaction(models.Model):
         self.invalidate_recordset(['payment_id', 'markup_fee_move_id'])
         if self.markup_fee_move_id:
             return self.payment_id
-        principal_lines, account = self._markup_check_debit_note(lock=True)
+        # Another payment may have cleared the selected lines since capture.
+        # Record the captured funds even if part of the principal stays open as credit.
+        principal_lines, account = self._markup_check_debit_note(lock=True, before_capture=False)
         invoice = self.markup_invoice_id
         note, fee_line = self._markup_create_debit_note(account)
         payment = self.payment_id
@@ -149,6 +153,9 @@ class PaymentTransaction(models.Model):
             payment.invoice_ids = [Command.link(invoice.id), Command.link(note.id)]
         if payment.state == 'draft':
             payment.action_post()
+        # Register Payment can set the payment in process while its entry is draft.
+        if payment.move_id.state == 'draft':
+            payment.move_id.action_post()
 
         receipt = payment.move_id.line_ids.filtered(lambda line: line.account_id == account)
         currency = self.currency_id
@@ -158,16 +165,37 @@ class PaymentTransaction(models.Model):
         (receipt | fee_line).reconcile()
         if not fee_line.reconciled or currency.compare_amounts(-receipt.amount_residual_currency, self.markup_principal_amount):
             raise UserError(_("The receipt could not settle the fee before allocating the principal."))
-        (receipt | principal_lines).reconcile()
+        expected = {fee_line.id: self.markup_amount}
+        remaining = self.markup_principal_amount
+        caps = dict(self.markup_principal_allocation)
+        # Reconcile within the quoted line caps. Apply lines covered by their cap
+        # first, then any whose cap covers the remaining credit. If a prior match
+        # was reversed, never let native reconciliation take more than the cap.
+        for line in principal_lines.sorted(
+            key=lambda line: currency.compare_amounts(line.amount_residual_currency, caps[line.id]) > 0
+        ):
+            amount = min(line.amount_residual_currency, remaining)
+            if (line.reconciled or currency.compare_amounts(amount, 0) <= 0
+                    or currency.compare_amounts(amount, caps[line.id]) > 0):
+                continue
+            (receipt | line).reconcile()
+            expected[line.id] = amount
+            remaining = currency.round(remaining - amount)
 
-        expected = dict(self.markup_principal_allocation)
-        expected[fee_line.id] = self.markup_amount
         matches = receipt.matched_debit_ids
-        if (not receipt.reconciled or set(matches.debit_move_id.ids) != set(expected)
+        # Odoo may match its exchange entry to the receipt in company currency.
+        # Count only document allocations; an FX match must consume no receipt currency.
+        exchange_moves = matches.exchange_move_id
+        matches = matches.filtered(lambda match: not (
+            match.debit_move_id.move_id in exchange_moves and currency.is_zero(match.credit_amount_currency)
+        ))
+        if (currency.compare_amounts(-receipt.amount_residual_currency, remaining)
+                or (currency.is_zero(remaining) and not receipt.reconciled)
+                or set(matches.debit_move_id.ids) != set(expected)
                 or any(currency.compare_amounts(
-                    sum(matches.filtered(lambda match: match.debit_move_id.id == line_id).mapped('debit_amount_currency')),
-                    amount,
-                ) for line_id, amount in expected.items())):
+                    sum(line_matches.mapped(amount_field)), expected[line_id],
+                ) for line_id, line_matches in matches.grouped(lambda match: match.debit_move_id.id).items()
+                    for amount_field in ('debit_amount_currency', 'credit_amount_currency'))):
             raise UserError(_("The receipt did not match the quoted fee and selected principal lines exactly."))
         self.write({
             'payment_id': payment.id, 'markup_fee_move_id': note.id,

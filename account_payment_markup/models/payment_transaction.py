@@ -189,6 +189,10 @@ class PaymentTransaction(models.Model):
             raise UserError(_("The payment fee is missing from invoice %s.", invoice.display_name))
         if invoice not in self.invoice_ids:
             self.invoice_ids = [Command.link(invoice.id)]
+        # The native saved-token wizard can leave the receipt entry in draft
+        # even when its payment is no longer draft. Make it available for reconciliation.
+        if self.operation == 'offline' and self.state == 'done' and self.payment_id.move_id.state == 'draft':
+            self.payment_id.move_id.action_post()
 
     def _create_payment(self, **extra_create_values):
         if self.markup_posting_method == 'debit_note':
@@ -232,11 +236,14 @@ class PaymentTransaction(models.Model):
             return
 
         posted = invoice.state == 'posted'
+        receipt_lines = self.payment_id.move_id.line_ids
+        receipt_partials = receipt_lines.matched_debit_ids
         if posted:
             previous_due = invoice.amount_residual
             # Recomputing a payment-term line can release an earlier payment or credit.
             credits = {credit: (credit.amount_residual, credit.amount_residual_currency)
                        for credit in invoice._get_reconciled_amls()}
+
             invoice.button_draft()
         self.markup_invoice_line_id = self.env['account.move.line'].create(dict(line, move_id=invoice.id, quantity=1))
         if posted:
@@ -246,7 +253,12 @@ class PaymentTransaction(models.Model):
                     invoice.js_assign_outstanding_line(credit.id)
             fee_in_invoice_currency = self.currency_id._convert(
                 self.markup_amount, invoice.currency_id, self.company_id, rate_date)
-            if (invoice.currency_id.compare_amounts(invoice.amount_residual, previous_due + fee_in_invoice_currency)
+            # Native Register Payment can apply this very receipt while the
+            # invoice is being reposted. Do not count it as a change to prior credits.
+            new_receipt_partials = (receipt_lines.matched_debit_ids - receipt_partials).filtered(
+                lambda partial: partial.debit_move_id.move_id == invoice)
+            due_without_new_receipt = invoice.amount_residual + sum(new_receipt_partials.mapped('debit_amount_currency'))
+            if (invoice.currency_id.compare_amounts(due_without_new_receipt, previous_due + fee_in_invoice_currency)
                     or any((credit.amount_residual, credit.amount_residual_currency) != prior_balance
                            for credit, prior_balance in credits.items())):
                 raise UserError(_("The fee could not be posted while preserving the existing payment allocations on %s.",
