@@ -1,8 +1,20 @@
 <odoo>
+    <template id="invoice_installment_markup_context" inherit_id="account_payment.portal_invoice_payment">
+        <xpath expr="//div[@id='o_payment_installments_modal']//t[@t-call='account_payment.form']" position="inside">
+            <t t-set="markup_installment_amount" t-value="next_amount_to_pay"/>
+            <t t-set="markup_installment_reference" t-value="next_payment_reference"/>
+        </xpath>
+    </template>
+    <template id="invoice_installment_markup_form" inherit_id="account_payment.form">
+        <xpath expr="//form[@id='o_payment_form']" position="attributes">
+            <attribute name="t-att-data-markup-installment-reference">markup_installment_reference</attribute>
+        </xpath>
+    </template>
     <template id="payment_checkout_markup_disclosure" inherit_id="payment.method_form">
         <xpath expr="//label[hasclass('o_payment_option_label')]" position="after">
             <t t-set="fee" t-value="pm_sudo._checkout_markup(provider_sudo, amount, currency, provider_sudo.env['res.partner'].browse(partner_id), invoice or sale_order or website_sale_order) if mode != 'validation' and amount and currency else {}"/>
-            <t t-call="account_payment_markup.payment_markup_disclosure"/>
+            <t t-set="installment_fee" t-value="pm_sudo._checkout_markup(provider_sudo, markup_installment_amount, currency, provider_sudo.env['res.partner'].browse(partner_id), invoice) if markup_installment_amount else {}"/>
+            <t t-call="account_payment_markup.payment_markup_disclosures"/>
         </xpath>
         <xpath expr="//div[@name='o_payment_inline_form']/t[@t-call]" position="inside">
             <t t-set="amount" t-value="fee.get('total', amount)"/>
@@ -11,11 +23,21 @@
     <template id="payment_token_markup_disclosure" inherit_id="payment.token_form">
         <xpath expr="//label[hasclass('o_payment_option_label')]" position="after">
             <t t-set="fee" t-value="token_sudo.payment_method_id._checkout_markup(token_sudo.provider_id, amount, currency, token_sudo.partner_id, invoice or sale_order or website_sale_order) if mode != 'validation' and amount and currency else {}"/>
-            <t t-call="account_payment_markup.payment_markup_disclosure"/>
+            <t t-set="installment_fee" t-value="token_sudo.payment_method_id._checkout_markup(token_sudo.provider_id, markup_installment_amount, currency, token_sudo.partner_id, invoice) if markup_installment_amount else {}"/>
+            <t t-call="account_payment_markup.payment_markup_disclosures"/>
         </xpath>
     </template>
+    <template id="payment_markup_disclosures">
+        <t t-call="account_payment_markup.payment_markup_disclosure">
+            <t t-set="fee_scope" t-value="'o_markup_full' if markup_installment_amount else ''"/>
+        </t>
+        <t t-if="markup_installment_amount" t-call="account_payment_markup.payment_markup_disclosure">
+            <t t-set="fee" t-value="installment_fee"/>
+            <t t-set="fee_scope" t-value="'o_markup_installment'"/>
+        </t>
+    </template>
     <template id="payment_markup_disclosure">
-        <span t-if="fee" class="o_manual_payment_fee small">
+        <span t-if="fee" t-attf-class="o_manual_payment_fee small {{ fee_scope or '' }}">
             <t t-out="fee['product'].display_name"/>:
             <span t-out="fee['fee']" t-options="{'widget': 'monetary', 'display_currency': currency}"/>
             · Total <strong t-out="fee['total']" t-options="{'widget': 'monetary', 'display_currency': currency}"/>

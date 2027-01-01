@@ -1,3 +1,5 @@
-.form-check:has(input[name="o_payment_radio"]:not(:checked)) .o_manual_payment_fee {
+.form-check:has(input[name="o_payment_radio"]:not(:checked)) .o_manual_payment_fee,
+#pay_with:has(#o_payment_installments_tab.active) .o_markup_full,
+#pay_with:not(:has(#o_payment_installments_tab.active)) .o_markup_installment {
     display: none;
 }

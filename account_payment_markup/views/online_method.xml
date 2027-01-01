@@ -1,13 +1,21 @@
 <odoo>
+    <data noupdate="1">
+        <!-- Existing methods and new companies use the same default. -->
+        <record id="default_markup_posting_method" model="ir.default">
+            <field name="field_id" ref="field_payment_method__markup_posting_method"/>
+            <field name="json_value">"reopen"</field>
+        </record>
+    </data>
     <record id="online_method_fees" model="ir.ui.view">
         <field name="name">payment.method.manual.markup</field>
         <field name="model">payment.method</field>
         <field name="inherit_id" ref="payment.payment_method_form"/>
         <field name="arch" type="xml">
             <xpath expr="//sheet/notebook" position="before">
-                <group name="checkout_markup" string="Checkout fee">
+                <group name="checkout_markup" string="Checkout Fee">
                     <field name="markup_percent"/>
                     <field name="markup_product_id" required="markup_percent &gt; 0"/>
+                    <field name="markup_posting_method" required="1"/>
                 </group>
             </xpath>
         </field>

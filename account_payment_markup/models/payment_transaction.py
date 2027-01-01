@@ -1,5 +1,12 @@
+from math import isfinite
+
 from odoo import Command, _, api, fields, models
 from odoo.exceptions import UserError
+
+from .payment_method import FEE_POSTING_METHODS
+
+
+ONLINE_OPERATIONS = ('online_direct', 'online_redirect', 'online_token')
 
 
 class PaymentTransaction(models.Model):
@@ -12,6 +19,10 @@ class PaymentTransaction(models.Model):
     markup_fee_move_id = fields.Many2one('account.move', string='Fee invoice', copy=False)
     markup_invoice_id = fields.Many2one('account.move', string='Original fee-bearing invoice', copy=False)
     markup_invoice_line_id = fields.Many2one('account.move.line', copy=False)
+    markup_posting_method = fields.Selection(FEE_POSTING_METHODS, default='reopen', readonly=True, copy=False)
+    markup_principal_amount = fields.Monetary(currency_field='currency_id', readonly=True, copy=False)
+    markup_installment_reference = fields.Char(readonly=True, copy=False)
+    markup_principal_allocation = fields.Json(readonly=True, copy=False)
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -20,9 +31,7 @@ class PaymentTransaction(models.Model):
             return transactions
         for tx in transactions:
             internal_payment = tx.operation == 'offline' and tx.payment_id and tx.payment_id.payment_type == 'inbound'
-            if tx.source_transaction_id or (not internal_payment and tx.operation not in (
-                'online_direct', 'online_redirect', 'online_token',
-            )):
+            if tx.source_transaction_id or (not internal_payment and tx.operation not in ONLINE_OPERATIONS):
                 continue
             order = tx._markup_sale_order()
             invoice = tx.invoice_ids[:1]
@@ -30,6 +39,10 @@ class PaymentTransaction(models.Model):
                 invoice = tx.payment_id.invoice_ids.filtered(lambda m: m.move_type == 'out_invoice')[:1]
                 if not invoice:
                     continue
+            method = tx.payment_method_id.sudo().with_company(tx.company_id)
+            if method.markup_product_id and method.markup_percent > 0 and (invoice or order):
+                if not isfinite(tx.amount) or tx.currency_id.compare_amounts(tx.amount, 0) <= 0:
+                    raise UserError(_("The principal amount to pay must be strictly positive."))
             fee = tx.payment_method_id._checkout_markup(
                 tx.provider_id, tx.amount, tx.currency_id, tx.partner_id, invoice or order)
             if fee and order and not invoice:
@@ -38,10 +51,20 @@ class PaymentTransaction(models.Model):
                     fee = tx.payment_method_id._checkout_markup(
                         tx.provider_id, tx.amount, tx.currency_id, tx.partner_id, invoice)
             if fee:
-                tx._markup_check_invoice_amendable(invoice, tx.amount)
+                posting_method = 'reopen'
+                allocation = False
+                if invoice and invoice.state == 'posted' and method.markup_posting_method == 'debit_note':
+                    posting_method = 'debit_note'
+                    allocation = tx._markup_select_principal(invoice)
+                else:
+                    tx._markup_check_invoice_amendable(invoice, tx.amount)
                 tx.write({'amount': fee['total'], 'markup_amount': fee['fee'],
                           'markup_product_id': fee['product'].id, 'markup_price_unit': fee['unit'],
-                          'markup_tax_ids': [Command.set(fee['taxes'].ids)], 'markup_invoice_id': invoice.id})
+                          'markup_tax_ids': [Command.set(fee['taxes'].ids)], 'markup_invoice_id': invoice.id,
+                          'markup_principal_amount': tx.amount, 'markup_posting_method': posting_method,
+                          'markup_principal_allocation': allocation})
+                if posting_method == 'debit_note':
+                    tx._markup_check_debit_note()
                 if internal_payment:
                     tx.payment_id.amount = tx.amount
         return transactions
@@ -62,7 +85,7 @@ class PaymentTransaction(models.Model):
         """Use the same accounting checks when quoting and before a new authorization."""
         if invoice and invoice.state not in ('draft', 'posted'):
             raise UserError(_("Invoice %s cannot be amended in its current state.", invoice.display_name))
-        if invoice and self.operation in ('online_direct', 'online_redirect', 'online_token'):
+        if invoice and self.operation in ONLINE_OPERATIONS:
             currency = invoice.currency_id
             requested = self.currency_id._convert(
                 principal, currency, self.company_id, fields.Date.to_date(self.create_date))
@@ -87,11 +110,36 @@ class PaymentTransaction(models.Model):
 
     def _set_pending(self, *, state_message=None, extra_allowed_states=()):
         if self.env.context.get('starting_payment_authorization'):
-            for tx in self.filtered(lambda t: t.markup_amount and not t.markup_invoice_line_id
-                                    and not t.markup_fee_move_id):
-                tx._markup_bind_invoice()
-                tx._markup_check_invoice_amendable(tx.markup_invoice_id, tx.amount - tx.markup_amount)
+            for tx in self:
+                tx._markup_check_before_submission()
         return super()._set_pending(state_message=state_message, extra_allowed_states=extra_allowed_states)
+
+    def _get_processing_values(self):
+        if self.state == 'draft':
+            self._markup_check_before_submission()
+        return super()._get_processing_values()
+
+    def _charge_with_token(self):
+        if self.markup_amount:
+            self._markup_lock(self)
+            self.invalidate_recordset(['state', 'payment_id'])
+            if self.state in ('done', 'authorized', 'cancel'):
+                return
+            # A pending provider attempt may require provider-specific inquiry, not
+            # resubmission. A fresh or explicitly failed attempt must pass preflight.
+            if self.state in ('draft', 'error'):
+                self._markup_check_before_submission()
+        return super()._charge_with_token()
+
+    def _markup_check_before_submission(self):
+        if not self.markup_amount or self.markup_invoice_line_id or self.markup_fee_move_id:
+            return
+        self._markup_bind_invoice()
+        if self.markup_posting_method == 'debit_note':
+            self._markup_check_debit_note(lock=True)
+        else:
+            principal = self.markup_principal_amount or (self.amount - self.markup_amount)
+            self._markup_check_invoice_amendable(self.markup_invoice_id, principal)
 
     def _markup_sale_order(self):
         return self.sale_order_ids[:1] if 'sale_order_ids' in self._fields else False
@@ -117,12 +165,15 @@ class PaymentTransaction(models.Model):
         return done
 
     def _post_process(self):
+        for tx in self.filtered(lambda t: t.state == 'done' and t.markup_posting_method == 'debit_note'):
+            with self.env.cr.savepoint():
+                tx.with_company(tx.company_id)._markup_post_debit_note_payment()
         for tx in self.filtered(lambda t: t.state == 'done' and not t.is_post_processed):
             tx._markup_prepare_invoice_payment()
         return super()._post_process()
 
     def _markup_prepare_invoice_payment(self):
-        if not self.markup_amount or self.markup_fee_move_id:
+        if not self.markup_amount or self.markup_fee_move_id or self.markup_posting_method == 'debit_note':
             return
         # Older or late-linked invoice transactions can have the native invoice relation
         # without our fee target. Order-only flows invoice their sale fee line natively.
@@ -138,8 +189,15 @@ class PaymentTransaction(models.Model):
             raise UserError(_("The payment fee is missing from invoice %s.", invoice.display_name))
         if invoice not in self.invoice_ids:
             self.invoice_ids = [Command.link(invoice.id)]
+        # The native saved-token wizard can leave the receipt entry in draft
+        # even when its payment is no longer draft. Make it available for reconciliation.
+        if self.operation == 'offline' and self.state == 'done' and self.payment_id.move_id.state == 'draft':
+            self.payment_id.move_id.action_post()
 
     def _create_payment(self, **extra_create_values):
+        if self.markup_posting_method == 'debit_note':
+            with self.env.cr.savepoint():
+                return self.with_company(self.company_id)._markup_post_debit_note_payment(**extra_create_values)
         # All native accounting payment creation must see the fee on the original invoice.
         self._markup_prepare_invoice_payment()
         return super()._create_payment(**extra_create_values)
@@ -178,11 +236,14 @@ class PaymentTransaction(models.Model):
             return
 
         posted = invoice.state == 'posted'
+        receipt_lines = self.payment_id.move_id.line_ids
+        receipt_partials = receipt_lines.matched_debit_ids
         if posted:
             previous_due = invoice.amount_residual
             # Recomputing a payment-term line can release an earlier payment or credit.
             credits = {credit: (credit.amount_residual, credit.amount_residual_currency)
                        for credit in invoice._get_reconciled_amls()}
+
             invoice.button_draft()
         self.markup_invoice_line_id = self.env['account.move.line'].create(dict(line, move_id=invoice.id, quantity=1))
         if posted:
@@ -192,7 +253,12 @@ class PaymentTransaction(models.Model):
                     invoice.js_assign_outstanding_line(credit.id)
             fee_in_invoice_currency = self.currency_id._convert(
                 self.markup_amount, invoice.currency_id, self.company_id, rate_date)
-            if (invoice.currency_id.compare_amounts(invoice.amount_residual, previous_due + fee_in_invoice_currency)
+            # Native Register Payment can apply this very receipt while the
+            # invoice is being reposted. Do not count it as a change to prior credits.
+            new_receipt_partials = (receipt_lines.matched_debit_ids - receipt_partials).filtered(
+                lambda partial: partial.debit_move_id.move_id == invoice)
+            due_without_new_receipt = invoice.amount_residual + sum(new_receipt_partials.mapped('debit_amount_currency'))
+            if (invoice.currency_id.compare_amounts(due_without_new_receipt, previous_due + fee_in_invoice_currency)
                     or any((credit.amount_residual, credit.amount_residual_currency) != prior_balance
                            for credit, prior_balance in credits.items())):
                 raise UserError(_("The fee could not be posted while preserving the existing payment allocations on %s.",
