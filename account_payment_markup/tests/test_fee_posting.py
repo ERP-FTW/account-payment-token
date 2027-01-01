@@ -1,5 +1,6 @@
 import logging
 from datetime import timedelta
+from itertools import product
 from unittest.mock import patch
 
 from odoo import Command, fields
@@ -51,6 +52,18 @@ class TestFeePosting(AccountTestInvoicingCommon):
             'amount': amount, 'operation': 'online_direct', **values,
         })
 
+    def _split_invoice(self, amount=100, **values):
+        partner = self.partner_a.with_company(self.company)
+        ordinary = partner.property_account_receivable_id
+        lease = ordinary.copy({'name': 'Synthetic lease receivable'})
+        partner.property_account_receivable_id = lease
+        try:
+            invoice = self._invoice(amount, **values)
+        finally:
+            partner.property_account_receivable_id = ordinary
+        self.assertEqual(self._receivables(invoice).account_id, lease)
+        return invoice
+
     @staticmethod
     def _receivables(move):
         return move.line_ids.filtered(lambda line: line.account_id.account_type == 'asset_receivable')
@@ -67,14 +80,16 @@ class TestFeePosting(AccountTestInvoicingCommon):
         self.assertEqual((note.invoice_date, note.invoice_date_due, note.date), (fields.Date.today(),) * 3)
         self.assertEqual(note.invoice_line_ids.product_id, self.product)
         fee = self._receivables(note)
-        receipt = self._receivables(tx.payment_id.move_id)
-        self.assertEqual(fee.account_id, receipt.account_id)
-        self.assertEqual(principal_lines.account_id, receipt.account_id)
-        self.assertEqual((fee.amount_residual, receipt.amount_residual), (0, 0))
-        matches = receipt.matched_debit_ids.sorted('id')
+        receipts = self._receivables(tx.payment_id.move_id)
+        self.assertEqual(fee.account_id, invoice.commercial_partner_id.with_company(self.company).property_account_receivable_id)
+        self.assertEqual(receipts.account_id, fee.account_id | principal_lines.account_id)
+        self.assertTrue(all(line.reconciled for line in fee | receipts))
+        matches = receipts.matched_debit_ids.sorted('id')
         self.assertEqual(matches[0].debit_move_id, fee)
+        self.assertEqual(matches[0].credit_move_id.account_id, fee.account_id)
         self.assertEqual(matches[0].amount, expected)
         self.assertEqual(matches[1:].debit_move_id, principal_lines)
+        self.assertEqual(matches[1:].credit_move_id.account_id, principal_lines.account_id)
         self.assertEqual(sum(matches[1:].mapped('amount')), tx.markup_principal_amount)
         return matches
 
@@ -143,7 +158,7 @@ class TestFeePosting(AccountTestInvoicingCommon):
     def test_saved_card_frozen_quote_both_modes_and_refunds(self):
         for mode in ('reopen', 'debit_note'):
             self.method.write({'markup_posting_method': mode, 'markup_percent': 2, 'markup_product_id': self.product.id})
-            invoice = self._invoice(100)
+            invoice = self._split_invoice() if mode == 'debit_note' else self._invoice(100)
             tx = self._tx(invoice, 100, operation='online_token', token_id=self.token.id)
             self.method.write({'markup_posting_method': 'reopen' if mode == 'debit_note' else 'debit_note',
                                'markup_percent': 9, 'markup_product_id': self.product.copy().id})
@@ -156,7 +171,9 @@ class TestFeePosting(AccountTestInvoicingCommon):
                 transport.assert_called_once()
             tx._post_process()
             paid = tx.payment_id
+            before = self._receivables(paid.move_id).matched_debit_ids
             tx._post_process()
+            self.assertEqual(self._receivables(paid.move_id).matched_debit_ids, before)
             self.assertEqual((invoice.amount_residual, paid.amount, paid.state, tx.payment_id), (0, 102, 'paid', paid))
             if mode == 'debit_note':
                 self._assert_note(tx, invoice, 2, self._receivables(invoice))
@@ -173,6 +190,8 @@ class TestFeePosting(AccountTestInvoicingCommon):
             refund_tx._post_process()
             self.assertFalse(refund_tx.markup_amount or refund_tx.markup_fee_move_id)
             self.assertEqual((refund_tx.payment_id.payment_type, refund_tx.payment_id.amount), ('outbound', 20))
+            self.assertEqual(refund_tx.payment_id.source_payment_id, paid)
+            self.assertEqual(self._receivables(paid.move_id).matched_debit_ids, before)
 
     def test_native_register_payment_saved_card(self):
         method_model = self.env['account.payment.method'].sudo()
@@ -184,11 +203,11 @@ class TestFeePosting(AccountTestInvoicingCommon):
             'payment_method_id': inbound.id, 'payment_provider_id': self.provider.id, 'journal_id': self.bank.id,
             'payment_account_id': self.company_data['default_account_assets'].id,
         })
-        for mode in ('debit_note', 'reopen'):
+        for mode, split in (('debit_note', False), ('debit_note', True), ('reopen', False)):
             self.method.markup_posting_method = mode
             for principal, gross in ((100, 102), (40, 40.80)):
-                with self.subTest(mode=mode, principal=principal):
-                    invoice = self._invoice(100)
+                with self.subTest(mode=mode, split=split, principal=principal):
+                    invoice = self._split_invoice() if split else self._invoice(100)
                     wizard = self.env['account.payment.register'].with_context(
                         active_model='account.move', active_ids=invoice.ids,
                     ).create({'journal_id': self.bank.id, 'payment_method_line_id': gateway.id,
@@ -216,8 +235,8 @@ class TestFeePosting(AccountTestInvoicingCommon):
                         self.assertEqual((invoice.amount_total, tx.markup_invoice_line_id.product_id),
                                          (100 + self.usd.round(principal * .02), self.product))
                         self.assertFalse(invoice.debit_note_ids)
-                    _logger.info('FEE_REGISTER mode=%s receipt=%s principal=%s residual=%s',
-                                 mode, gross, principal, invoice.amount_residual)
+                    _logger.info('FEE_REGISTER mode=%s split=%s receipt=%s principal=%s residual=%s',
+                                 mode, split, gross, principal, invoice.amount_residual)
 
     def test_foreign_currency_exact_document_amounts(self):
         eur = self.env.ref('base.EUR')
@@ -227,11 +246,12 @@ class TestFeePosting(AccountTestInvoicingCommon):
             {'name': today - timedelta(days=120), 'company_id': self.company.id, 'currency_id': eur.id, 'rate': 1},
             {'name': today - timedelta(days=1), 'company_id': self.company.id, 'currency_id': eur.id, 'rate': .8},
         ])
-        for old_rate, new_rate in ((1, .8), (.8, 1)):
+        for (old_rate, new_rate), split in product(((1, .8), (.8, 1)), (False, True)):
             rates[0].rate, rates[1].rate = old_rate, new_rate
             for principal, fee in ((100, 2), (40, .8)):
-                with self.subTest(old_rate=old_rate, new_rate=new_rate, principal=principal):
-                    invoice = self._invoice(100, currency_id=eur.id)
+                with self.subTest(old_rate=old_rate, new_rate=new_rate, principal=principal, split=split):
+                    make_invoice = self._split_invoice if split else self._invoice
+                    invoice = make_invoice(100, currency_id=eur.id)
                     line = self._receivables(invoice)
                     tx = self._tx(invoice, principal)
                     self.assertEqual(tx._get_processing_values()['amount'], principal + fee)
@@ -240,28 +260,30 @@ class TestFeePosting(AccountTestInvoicingCommon):
                     fee_line = self._receivables(note)
                     matches = receipt.matched_debit_ids.sorted('id')
                     self.assertEqual(matches[0].debit_move_id, fee_line)
-                    self.assertEqual(fee_line.account_id, receipt.account_id)
+                    self.assertEqual(matches[0].credit_move_id.account_id, fee_line.account_id)
+                    self.assertEqual(receipt.account_id, fee_line.account_id | line.account_id)
                     self.assertEqual((note.amount_total, note.amount_residual, invoice.amount_residual,
-                                      receipt.amount_residual_currency), (fee, 0, 100 - principal, 0))
-                    self.assertTrue(receipt.reconciled)
+                                      sum(receipt.mapped('amount_residual_currency'))), (fee, 0, 100 - principal, 0))
+                    self.assertTrue(all(receipt.mapped('reconciled')))
                     for aml, expected in ((fee_line, fee), (line, principal)):
                         parts = matches.filtered(lambda p: p.debit_move_id == aml)
                         self.assertEqual((sum(parts.mapped('debit_amount_currency')),
                                           sum(parts.mapped('credit_amount_currency'))), (expected, expected))
-                    _logger.info('FEE_FX rates=%s->%s principal=%s fee=%s residual=%s exchange=%s',
-                                 old_rate, new_rate, principal, fee, invoice.amount_residual,
+                    _logger.info('FEE_FX split=%s rates=%s->%s principal=%s fee=%s residual=%s exchange=%s',
+                                 split, old_rate, new_rate, principal, fee, invoice.amount_residual,
                                  (matches.exchange_move_id | line.exchange_move_ids).ids)
 
     def _assert_captured_credit(self, tx, invoice, applied, credit, *, selected=None):
         payment = tx.payment_id
-        receipt = self._receivables(payment.move_id)
+        receipts = self._receivables(payment.move_id)
         principal = selected if selected is not None else self._receivables(invoice)
+        receipt = receipts.filtered(lambda line: line.account_id == principal.account_id)
         note = tx.markup_fee_move_id
         fee = self._receivables(note)
-        matches = receipt.matched_debit_ids.sorted('id')
+        matches = receipts.matched_debit_ids.sorted('id')
         self.assertEqual((payment.move_id.state, payment.amount, note.debit_origin_id, note.state, note.amount_residual),
                          ('posted', tx.amount, invoice, 'posted', 0))
-        self.assertEqual((fee.account_id, receipt.account_id), (principal.account_id, principal.account_id))
+        self.assertEqual(matches[0].credit_move_id.account_id, fee.account_id)
         self.assertEqual((matches[0].debit_move_id, matches[0].amount), (fee, tx.markup_amount))
         self.assertEqual(matches[1:].debit_move_id, principal if applied else self.env['account.move.line'])
         self.assertEqual(sum(matches[1:].mapped('amount')), applied)
@@ -290,7 +312,7 @@ class TestFeePosting(AccountTestInvoicingCommon):
             Command.create({'value': 'percent', 'value_amount': 50, 'nb_days': 0}),
             Command.create({'value': 'percent', 'value_amount': 50, 'nb_days': 120}),
         ]})
-        invoice = self._invoice(1800, invoice_payment_term_id=term.id)
+        invoice = self._split_invoice(1800, invoice_payment_term_id=term.id)
         selected, unselected = self._receivables(invoice).sorted('date_maturity')
         reference = invoice._get_invoice_next_payment_values()['next_payment_reference']
         tx = self._tx(invoice, 900, markup_installment_reference=reference)
@@ -348,3 +370,23 @@ class TestFeePosting(AccountTestInvoicingCommon):
         self._finish(standalone)
         self.assertEqual(standalone.markup_fee_move_id.amount_total, 2)
         self.assertFalse(standalone.markup_fee_move_id.debit_origin_id)
+
+    def test_ach_with_zero_markup_posts_only_principal(self):
+        ach = self.env.ref('payment.payment_method_ach_direct_debit').with_company(self.company)
+        ach.write({'markup_percent': 0, 'markup_product_id': self.product.id, 'markup_posting_method': 'debit_note'})
+        invoice = self._split_invoice(300)
+        tx = self._tx(invoice, 300, payment_method_id=ach.id)
+        self.assertEqual(tx._get_processing_values()['amount'], 300)
+        payment = self._finish(tx)
+        self.assertEqual((payment.amount, payment.move_id.state, invoice.amount_residual), (300, 'posted', 0))
+        self.assertFalse(tx.markup_amount or tx.markup_fee_move_id or invoice.debit_note_ids)
+
+    def test_captured_split_receipt_cannot_be_reshaped_in_draft(self):
+        invoice = self._split_invoice()
+        tx = self._tx(invoice, 100)
+        payment = self._finish(tx)
+        payment.action_draft()
+        with self.assertRaisesRegex(UserError, 'captured split checkout receipt'), self.env.cr.savepoint():
+            payment.amount = 200
+        self.assertEqual(payment.amount, 102)
+        self.assertCountEqual(self._receivables(payment.move_id).mapped('balance'), [-100, -2])
