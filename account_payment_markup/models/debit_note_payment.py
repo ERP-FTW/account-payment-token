@@ -97,7 +97,7 @@ class PaymentTransaction(models.Model):
         return self.provider_id.journal_id.inbound_payment_method_line_ids.filtered(
             lambda line: line.payment_provider_id == self.provider_id)
 
-    def _markup_create_debit_note(self, account):
+    def _markup_create_debit_note(self):
         invoice = self.markup_invoice_id
         today = fields.Date.context_today(self)
         note = self.env['account.move'].create({
@@ -112,10 +112,11 @@ class PaymentTransaction(models.Model):
                 'price_unit': self.markup_price_unit, 'tax_ids': [Command.set(self.markup_tax_ids.ids)],
             })],
         })
-        fee_line = note.line_ids.filtered(lambda line: line.display_type == 'payment_term')
-        fee_line.account_id = account
         note.action_post()
+        # Keep the note's native company/partner/fiscal-position receivable.
+        fee_line = note.line_ids.filtered(lambda line: line.display_type == 'payment_term')
         if (len(fee_line) != 1 or fee_line.date_maturity != note.invoice_date
+                or fee_line.account_id.account_type != 'asset_receivable' or not fee_line.account_id.reconcile
                 or self.currency_id.compare_amounts(fee_line.amount_residual_currency, self.markup_amount)):
             raise UserError(_("The posted fee debit note does not match the quoted fee or due date."))
         return note, fee_line
@@ -132,7 +133,7 @@ class PaymentTransaction(models.Model):
         # Record the captured funds even if part of the principal stays open as credit.
         principal_lines, account = self._markup_check_debit_note(lock=True, before_capture=False)
         invoice = self.markup_invoice_id
-        note, fee_line = self._markup_create_debit_note(account)
+        note, fee_line = self._markup_create_debit_note()
         payment = self.payment_id
         if not payment:
             # The native transaction helper reconciles all invoices in one batch. Keep
@@ -151,19 +152,29 @@ class PaymentTransaction(models.Model):
             })
         else:
             payment.invoice_ids = [Command.link(invoice.id), Command.link(note.id)]
-        if payment.state == 'draft':
+        post_payment = payment.state == 'draft'
+        if fee_line.account_id != account:
+            payment._markup_split_debit_note_receipt(fee_line, self.markup_amount)
+        if post_payment:
             payment.action_post()
         # Register Payment can set the payment in process while its entry is draft.
         if payment.move_id.state == 'draft':
             payment.move_id.action_post()
 
-        receipt = payment.move_id.line_ids.filtered(lambda line: line.account_id == account)
+        _liquidity, receipts, _writeoff = payment._seek_for_lines()
+        receipt = receipts.filtered(lambda line: line.account_id == account)
+        fee_receipt = receipts.filtered(lambda line: line.account_id == fee_line.account_id)
         currency = self.currency_id
-        if (payment.move_id.state != 'posted' or len(receipt) != 1 or receipt.matched_debit_ids
-                or currency.compare_amounts(-receipt.amount_residual_currency, self.amount)):
+        expected_receipt = self.amount if fee_receipt == receipt else self.markup_principal_amount
+        if (payment.move_id.state != 'posted' or len(receipt) != 1 or len(fee_receipt) != 1
+                or receipts != (receipt | fee_receipt) or receipts.matched_debit_ids
+                or currency.compare_amounts(-receipt.amount_residual_currency, expected_receipt)
+                or (fee_receipt != receipt and currency.compare_amounts(
+                    -fee_receipt.amount_residual_currency, self.markup_amount))):
             raise UserError(_("The posted receipt does not match the checkout total."))
-        (receipt | fee_line).reconcile()
-        if not fee_line.reconciled or currency.compare_amounts(-receipt.amount_residual_currency, self.markup_principal_amount):
+        (fee_receipt | fee_line).reconcile()
+        if (not fee_line.reconciled or (fee_receipt != receipt and not fee_receipt.reconciled)
+                or currency.compare_amounts(-receipt.amount_residual_currency, self.markup_principal_amount)):
             raise UserError(_("The receipt could not settle the fee before allocating the principal."))
         expected = {fee_line.id: self.markup_amount}
         remaining = self.markup_principal_amount
@@ -182,7 +193,7 @@ class PaymentTransaction(models.Model):
             expected[line.id] = amount
             remaining = currency.round(remaining - amount)
 
-        matches = receipt.matched_debit_ids
+        matches = receipts.matched_debit_ids
         # Odoo may match its exchange entry to the receipt in company currency.
         # Count only document allocations; an FX match must consume no receipt currency.
         exchange_moves = matches.exchange_move_id
@@ -202,3 +213,47 @@ class PaymentTransaction(models.Model):
             'invoice_ids': [Command.link(invoice.id), Command.link(note.id)],
         })
         return payment
+
+
+class AccountPayment(models.Model):
+    _inherit = 'account.payment'
+
+    def _markup_split_debit_note_receipt(self, fee_line, fee_amount):
+        self.ensure_one()
+        # The saved-token wizard may already have made the draft move. Generate
+        # one natively if needed so liquidity, date and currency stay native.
+        if not self.move_id:
+            self._generate_journal_entry()
+        _liquidity, counterpart, _writeoff = self._seek_for_lines()
+        if (self.move_id.state != 'draft' or len(counterpart) != 1
+                or counterpart.account_id != self.destination_account_id
+                or self.currency_id.compare_amounts(-counterpart.amount_currency, self.amount)):
+            raise UserError(_("The fee and principal must be allocated before posting the receipt."))
+        # Convert at receipt date, not at the invoice or note rate. Assign
+        # rounding to principal so the original outstanding debit is unchanged.
+        fee_balance = self.currency_id._convert(-fee_amount, self.company_id.currency_id, self.company_id, self.date)
+        self.move_id.write({'line_ids': [
+            Command.update(counterpart.id, {
+                'amount_currency': counterpart.amount_currency + fee_amount,
+                'balance': counterpart.balance - fee_balance,
+            }),
+            Command.create({
+                'name': counterpart.name,
+                'account_id': fee_line.account_id.id,
+                'partner_id': counterpart.partner_id.id,
+                'date_maturity': counterpart.date_maturity,
+                'currency_id': counterpart.currency_id.id,
+                'amount_currency': -fee_amount,
+                'balance': fee_balance,
+            }),
+        ]})
+
+    def _synchronize_to_moves(self, changed_fields):
+        # Native draft synchronization assumes a single counterpart. Refuse
+        # edits that would reshape an existing split capture after a draft reset.
+        if set(self._get_trigger_fields_to_synchronize()).intersection(changed_fields):
+            for payment in self.filtered(lambda pay: pay.move_id.state == 'draft'):
+                if (len(payment._seek_for_lines()[1].account_id) > 1
+                        and payment.payment_transaction_id.sudo().markup_posting_method == 'debit_note'):
+                    raise UserError(_("You cannot change the accounting details of a captured split checkout receipt."))
+        return super()._synchronize_to_moves(changed_fields)
